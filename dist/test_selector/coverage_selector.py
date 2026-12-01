@@ -1,4 +1,4 @@
-"""CoverageSelector - 构建 测试用例 -> 覆盖文件/行号 映射。
+"""CoverageSelector - 构建 测试用例 -> 覆盖文件/行号/限定函数名 映射。
 
 依赖仓库适配器（adapter）提供仓库差异点：
 - is_test_case_dir：识别覆盖率数据目录下的测试用例目录
@@ -37,7 +37,7 @@ class CoverageSelector:
         """
         Args:
             coverage_data_dir: 覆盖率数据目录（仅构建 map 时需要）
-            source_dir: 源代码目录（仅函数级匹配 / 噪音过滤时需要）
+            source_dir: 与覆盖率采集版本一致的源代码目录（构建函数覆盖快照 / 噪音过滤时需要）
             adapter: 仓库适配器（必须提供）
         """
         if adapter is None:
@@ -45,7 +45,7 @@ class CoverageSelector:
         self.adapter = adapter
         self.coverage_data_dir = Path(coverage_data_dir) if coverage_data_dir else None
         self.source_dir = Path(source_dir) if source_dir else None
-        self.test_case_map = {}  # test_case_name -> {files: {filepath: {lines}}}
+        self.test_case_map = {}  # test_case_name -> {files, functions}
         self._noise_filter = NoiseFilter()
 
     def scan_test_cases(self) -> list[str]:
@@ -115,7 +115,8 @@ class CoverageSelector:
                         lines_by_file_id[file_id].add(tono)
 
             # 回退：coverage.py v7.x 纯行覆盖模式（has_arcs=0）时 arc 表为空，
-            # 行号存于 line_bits 位图（numbits：字节 k 的第 i 位 = 行 k*8+i+1）
+            # 行号存于 line_bits 位图（numbits：字节 k 的第 i 位 = 行 k*8+i，
+            # 与 coverage.numbits.numbits_to_nums 一致）
             empty_file_ids = [file_id for file_id in file_ids if not lines_by_file_id[file_id]]
             try:
                 for start in range(0, len(empty_file_ids), batch_size):
@@ -129,7 +130,7 @@ class CoverageSelector:
                         for byte_i, byte in enumerate(numbits):
                             for bit_i in range(8):
                                 if byte & (1 << bit_i):
-                                    lines_by_file_id[file_id].add(byte_i * 8 + bit_i + 1)
+                                    lines_by_file_id[file_id].add(byte_i * 8 + bit_i)
             except sqlite3.OperationalError:
                 pass  # 旧 schema 无 line_bits 表
 
@@ -159,7 +160,9 @@ class CoverageSelector:
         return self.adapter.resolve_source_file(self.source_dir, filename)
 
     def build_test_case_map(self) -> dict:
-        """构建 测试用例 -> 覆盖文件映射（含行号）"""
+        """构建 测试用例 -> 覆盖文件/行号/限定函数名 映射。"""
+        if not self.source_dir:
+            raise ValueError("source_dir is required to build covered function mappings")
         print("Scanning test cases...")
         test_cases = self.scan_test_cases()
         print(f"  Found {len(test_cases)} test cases")
@@ -194,6 +197,16 @@ class CoverageSelector:
                         if lines:
                             file_lines_map[filename].update(lines)
 
+            # 只保留覆盖到的限定函数名，函数内精确行号不落盘：
+            # 匹配只判断"用例是否覆盖该函数"，展示行号由 files 与 PR 变更行求交集得出。
+            function_map = {}
+            for filename, lines in file_lines_map.items():
+                source_file = self._resolve_source_file(filename)
+                if source_file and source_file.exists():
+                    covered_functions = FunctionParser.get_covered_functions(str(source_file), lines)
+                    if covered_functions:
+                        function_map[filename] = set(covered_functions)
+
             normalized_name = self.normalize_test_name(test_case)
             # 参数化用例（...[param_id]）默认合并为无参数条目：入参实例共享同一函数代码，推荐粒度是函数；
             # adapter 关闭合并时保留参数化实例为独立条目
@@ -202,6 +215,7 @@ class CoverageSelector:
             if entry is None:
                 self.test_case_map[base_name] = {
                     "files": dict(file_lines_map),
+                    "functions": dict(function_map),
                     "file_count": len(file_lines_map),
                     "line_count": sum(len(v) for v in file_lines_map.values()),
                 }
@@ -209,10 +223,17 @@ class CoverageSelector:
                 tgt = entry["files"]
                 for f, lines in file_lines_map.items():
                     tgt.setdefault(f, set()).update(lines)
+                tgt_functions = entry["functions"]
+                for f, functions in function_map.items():
+                    tgt_functions.setdefault(f, set()).update(functions)
                 entry["file_count"] = len(tgt)
                 entry["line_count"] = sum(len(v) for v in tgt.values())
 
-            print(f"    -> {len(file_lines_map)} files, {sum(len(v) for v in file_lines_map.values())} lines")
+            function_count = sum(len(functions) for functions in function_map.values())
+            print(
+                f"    -> {len(file_lines_map)} files, {sum(len(v) for v in file_lines_map.values())} lines, "
+                f"{function_count} functions"
+            )
 
         return self.test_case_map
 
@@ -222,12 +243,14 @@ class CoverageSelector:
         for test_case, data in self.test_case_map.items():
             serializable_map[test_case] = {
                 "files": {k: list(v) for k, v in data["files"].items()},
+                "functions": {filepath: sorted(functions) for filepath, functions in data["functions"].items()},
                 "file_count": data["file_count"],
                 "line_count": data["line_count"],
             }
 
         with open(output_path, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(serializable_map, f, indent=2, ensure_ascii=False)
+            # 紧凑序列化：体积由行号/函数名数组决定，缩进无意义且会放大 2~3 倍
+            json.dump(serializable_map, f, ensure_ascii=False, separators=(",", ":"))
         print(f"\nTest case mapping saved to: {output_path}")
 
     def load_map(self, input_path: str = "test_case_map.json"):
@@ -239,6 +262,8 @@ class CoverageSelector:
         for test_case, data in serializable_map.items():
             self.test_case_map[test_case] = {
                 "files": {k: set(v) for k, v in data["files"].items()},
+                # 兼容旧格式：值若为 {函数名: 行号列表}，set() 取键即函数名集合
+                "functions": {filepath: set(functions) for filepath, functions in data["functions"].items()},
                 "file_count": data["file_count"],
                 "line_count": data["line_count"],
             }

@@ -275,6 +275,7 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
                     enable_file_match=False,  # File-level matching reserved for renamed/deleted files only
                     enable_skip_imports=args.skip_imports,
                     enable_dedup=args.dedup,
+                    base_content_getter=base_content_getter,
                 )
 
             # Process renamed/deleted files: file-level matching with the base path

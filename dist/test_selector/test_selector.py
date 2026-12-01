@@ -1,10 +1,11 @@
-"""TestSelector - 基于代码变更选择受影响测试用例（行级粒度）。
+"""TestSelector - 基于代码变更选择受影响测试用例（行级/函数级粒度）。
 
 功能：
 - 路径规范化：通用版（adapter.normalize_changed_path，兼容 PRODUCT_PREFIX 与 '{repo_name}/'）
 - 源文件解析：adapter.resolve_source_file（source_dir/<repo_name>/<rel_path>）
-- 函数区间复用：每文件只解析一次 function_ranges
-- 函数级匹配使用 get_lines_functions（区间线性扫描）
+- PR 变更函数从 base 源码提取，避免使用变更后源码造成行号漂移
+- 函数级匹配使用 Map 构建期保存的限定函数名；展示行号取覆盖行与变更行的交集
+- 单路由：能归类到函数的变更行只走函数级匹配，归不到函数的行才走行级匹配
 """
 
 from collections import defaultdict
@@ -15,7 +16,7 @@ from .repos.base import RepoAdapter
 
 
 class TestSelector:
-    """测试选择器 - 根据代码变更选择要运行的测试用例（行级粒度）"""
+    """测试选择器 - 根据代码变更选择要运行的测试用例（行级/函数级粒度）"""
 
     def __init__(self, test_case_map: dict, adapter: RepoAdapter):
         self.test_case_map = test_case_map
@@ -31,24 +32,30 @@ class TestSelector:
         enable_file_match: bool = True,
         enable_skip_imports: bool = False,
         enable_dedup: bool = False,
+        base_content_getter=None,
     ) -> tuple[list[tuple[str, dict[str, set[int]], int]], str]:
         """
-        基于变更文件选择受影响的测试用例，支持 3 种独立匹配粒度：
+        基于变更文件选择受影响的测试用例，支持 3 种匹配粒度：
         - 行级匹配：变更行与覆盖行的精确交集
-        - 函数级匹配：整个函数体区间匹配
+        - 函数级匹配：「文件路径 + 限定函数名」与 Map 中保存的覆盖函数匹配
         - 文件级匹配：覆盖该文件的任意行即匹配
 
-        各级联：仅当当前粒度找不到测试时才尝试下一级。
+        行级与函数级并行执行后合并去重，每个变更行只走一条路由：能从 base 源码
+        归类到函数、且该函数名在 Map 中存在（函数级匹配有机会命中）的变更行只由
+        函数级匹配负责选中；其余变更行（模块级、类体赋值，以及 Map 中不存在的函数）
+        由行级匹配兜底选中；展示与计数仍取该用例覆盖的全部变更行。
+        仅当两者都找不到测试时才尝试文件级。
 
         Args:
             changed_files_with_lines: 变更文件及其行号 {filepath: {lineno, ...}}
-            min_affected_lines: 最小受影响行数，低于此值不选择
+            min_affected_lines: 最小受影响行数，低于此值不选择（仅行级路由生效）
             source_dir: 源代码目录，用于函数/文件级展开
             enable_line_match: 是否启用行级匹配
             enable_function_match: 是否启用函数级匹配
             enable_file_match: 是否启用文件级匹配
             enable_skip_imports: 是否跳过 import 语句行（仅函数级匹配有效）
             enable_dedup: 是否启用去重
+            base_content_getter: PR base 文件内容回调；提供时以其识别变更函数，避免行号漂移
 
         Returns:
             (selected_tests, expand_reason)
@@ -63,40 +70,104 @@ class TestSelector:
         for f, lines in changed_files_with_lines.items():
             normalized_changed[self.adapter.normalize_changed_path(f)] = lines
 
-        total_changed_lines = sum(len(lines) for lines in normalized_changed.values())
+        # ----- Stage 0: 从 base 源码识别变更函数，并据此划分每个变更行的路由 -----
+        # PR 使用 base 源码识别变更函数；Map 中的覆盖函数也来自构建期源码快照。
+        changed_functions = {}  # {filepath: {qualified_func_name: Set[linenos]}}
+        function_match_available = enable_function_match and bool(source_dir or base_content_getter)
+        if function_match_available:
+            for changed_file, changed_lines in normalized_changed.items():
+                if base_content_getter:
+                    base_path = f"{self.adapter.product_code_prefix}{changed_file}"
+                    base_source = base_content_getter(base_path)
+                    line_to_function = FunctionParser.get_lines_functions_from_source(
+                        base_source, changed_lines, base_path,
+                    )
+                else:
+                    source_file = self.adapter.resolve_source_file(Path(source_dir), changed_file)
+                    if not source_file:
+                        continue
+                    line_to_function = FunctionParser.get_lines_functions(
+                        str(source_file), changed_lines, skip_imports=enable_skip_imports,
+                    )
+
+                func_to_lines = defaultdict(set)
+                for line, func_name in line_to_function.items():
+                    func_to_lines[func_name].add(line)
+
+                if func_to_lines:
+                    changed_functions[changed_file] = func_to_lines
+
+        # Map 中每个文件"可被匹配到"的函数名集合：函数级匹配只会命中这些名字。
+        # 仅凭源码把行归到函数还不够——若该函数名在 Map 中完全不存在（构建后改名、
+        # 新增函数），这些行移出行级路由后必然无人认领，因此仍留在行级路由兜底，
+        # 避免整批静默丢用例。
+        known_funcs = defaultdict(set)  # {filepath: {限定函数名, ...}}
+        for data in self.test_case_map.values():
+            for covered_file, covered_functions in data.get("functions", {}).items():
+                if covered_functions:
+                    known_funcs[covered_file].update(covered_functions)
+
+        # 单路由：能归类到"Map 已知函数"的变更行只由函数级匹配负责，其余行走行级匹配
+        line_route = {}  # {filepath: 实际参与行级选中的变更行}
+        for changed_file, changed_lines in normalized_changed.items():
+            func_to_lines = changed_functions.get(changed_file)
+            known = known_funcs.get(changed_file) or set()
+            if func_to_lines and known:
+                routable_lines = set()
+                unknown_funcs = set()
+                for func_name, lines in func_to_lines.items():
+                    if func_name in known:
+                        routable_lines.update(lines)
+                    else:
+                        unknown_funcs.add(func_name)
+                line_route[changed_file] = changed_lines - routable_lines
+                if enable_line_match:
+                    print(
+                        f"  [Route] {changed_file}: {len(routable_lines)} lines -> function match,"
+                        f" {len(line_route[changed_file])} lines -> line match"
+                    )
+                    if unknown_funcs:
+                        print(
+                            f"  [Route] {changed_file}: function(s) not in Map, fallback to line"
+                            f" match: {', '.join(sorted(unknown_funcs))}"
+                        )
+            else:
+                line_route[changed_file] = changed_lines
+
+        # source_dir + skip_imports 模式下，函数级展示沿用旧行为：剔除 import 行
+        import_exclude = {}  # {filepath: import 行}
+        if enable_skip_imports and source_dir:
+            for changed_file in changed_functions:
+                source_file = self.adapter.resolve_source_file(Path(source_dir), changed_file)
+                if source_file:
+                    import_exclude[changed_file] = FunctionParser._get_import_lines(str(source_file))
 
         # ===== 行级匹配 + 函数级匹配（并行执行，合并去重） =====
         line_results = []  # [(test_case, affected_detail, total_lines)]
         func_results = []  # [(test_case, affected_detail, total_lines)]
 
-        # ----- Stage 1: 行级匹配 -----
+        # ----- Stage 1: 行级匹配（仅对走行级路由的变更行判定选中） -----
         if enable_line_match:
             for test_case, data in self.test_case_map.items():
                 covered_files = data["files"]  # {filepath: {lineno, ...}}
 
-                # 行级匹配：计算该测试覆盖了哪些变更行
-                affected_detail = {}  # {filepath: set of covered changed lines}
-                all_intersected_lines = set()  # 所有文件交集的并集
+                # 是否覆盖了任一行级路由的变更行
+                route_hit = False
+                for changed_file, route_lines in line_route.items():
+                    if not route_lines:
+                        continue
+                    covered_lines = covered_files.get(changed_file)
+                    if covered_lines and (route_lines & covered_lines):
+                        route_hit = True
+                        break
 
-                for changed_file, changed_lines in normalized_changed.items():
-                    if changed_file in covered_files:
-                        covered_lines = covered_files[changed_file]
-                        # 计算变更行与覆盖行的交集
-                        intersected_lines = changed_lines & covered_lines
-                        if intersected_lines:
-                            affected_detail[changed_file] = intersected_lines
-                            all_intersected_lines.update(intersected_lines)
+                if not route_hit:
+                    continue
 
-                # 计算整体覆盖密度：交集行数 / 总变更行数
-                overall_density = len(all_intersected_lines) / total_changed_lines if total_changed_lines else 0
-
-                # 按覆盖密度与最小受影响行数过滤
-                if (
-                    all_intersected_lines
-                    and overall_density >= 0.0  # COVERAGE_DENSITY_THRESHOLD = 0.0
-                    and len(all_intersected_lines) >= min_affected_lines
-                ):
-                    line_results.append((test_case, affected_detail, len(all_intersected_lines)))
+                # 展示与计数仍取该用例覆盖的全部变更行（含已归函数路由的行），与旧行为一致
+                affected_detail, total_lines = self._covered_changed_detail(test_case, normalized_changed)
+                if total_lines >= min_affected_lines:
+                    line_results.append((test_case, affected_detail, total_lines))
 
             # 按受影响行数排序（多者在前）
             line_results.sort(key=lambda x: x[2], reverse=True)
@@ -117,106 +188,36 @@ class TestSelector:
                         claimed_lines.update(test_lines)
                 line_results = deduplicated
 
-        # ----- Stage 2: 函数级匹配 -----
-        if enable_function_match and source_dir:
-            # 收集变更行所属的函数
-            changed_functions = {}  # {filepath: {func_name: Set[linenos]}}
-            changed_function_ranges = {}  # {filepath: function_ranges} - 每个文件只解析一次
-
-            for changed_file, changed_lines in normalized_changed.items():
-                source_file = self.adapter.resolve_source_file(Path(source_dir), changed_file)
-
-                if not source_file:
-                    continue
-
-                # 每个变更文件只解析一次函数区间，供行映射与后续区间查询复用
-                function_ranges = FunctionParser.get_function_ranges(str(source_file))
-
-                # 获取变更行的函数映射（复用预解析区间）
-                line_to_function = FunctionParser.get_lines_functions(
-                    str(source_file), changed_lines, skip_imports=enable_skip_imports,
-                    function_ranges=function_ranges,
-                )
-
-                # 按函数名分组
-                func_to_lines = defaultdict(set)
-                for line, func_name in line_to_function.items():
-                    func_to_lines[func_name].add(line)
-
-                if func_to_lines:
-                    changed_functions[changed_file] = func_to_lines
-                    changed_function_ranges[changed_file] = function_ranges
-
-            if changed_functions:
-                # 构建 函数 -> 覆盖该函数的测试 映射
-                func_to_tests = defaultdict(list)
-
-                for test_case, data in self.test_case_map.items():
-                    covered_files = data["files"]
-
-                    for changed_file, func_to_lines in changed_functions.items():
-                        if changed_file not in covered_files:
+        # ----- Stage 2: 函数级匹配（已归类到函数的变更行由此负责） -----
+        if changed_functions:
+            seen_func = set()
+            for changed_file, func_to_lines in changed_functions.items():
+                for func_name in func_to_lines:
+                    # key 包含文件路径和限定函数名，避免跨文件及同名函数误匹配。
+                    for test_case, data in self.test_case_map.items():
+                        if test_case in seen_func:
                             continue
-
-                        covered_lines = covered_files[changed_file]
-
-                        # 每个变更文件只解析一次源文件
-                        source_file = self.adapter.resolve_source_file(Path(source_dir), changed_file)
-
-                        if not source_file:
+                        # functions 只保存函数名集合，命中即表示该用例覆盖此限定函数
+                        if func_name not in data.get("functions", {}).get(changed_file, set()):
                             continue
+                        seen_func.add(test_case)
+                        affected_detail, total_lines = self._covered_changed_detail(
+                            test_case, normalized_changed, exclude_lines=import_exclude,
+                        )
+                        func_results.append(
+                            (
+                                test_case,
+                                affected_detail,
+                                # 行级无交集时给固定分：Map 不再保存函数内行号
+                                total_lines or 1,
+                            )
+                        )
+                        print(
+                            f"  [Function match] {test_case} covers function '{func_name}' in"
+                            f" {changed_file}"
+                        )
 
-                        # 复用收集阶段解析的函数区间
-                        func_ranges = changed_function_ranges.get(changed_file, {})
-
-                        # 过滤 import 语句行（仅展示用），只计算一次
-                        if enable_skip_imports:
-                            import_lines = FunctionParser._get_import_lines(str(source_file))
-                            display_changed_lines = normalized_changed.get(changed_file, set()) - import_lines
-                        else:
-                            display_changed_lines = normalized_changed.get(changed_file, set())
-
-                        for func_name in func_to_lines:
-                            if func_name not in func_ranges:
-                                continue
-
-                            # 合并所有匹配的函数区间
-                            func_all_lines = set()
-                            for func_start, func_end in func_ranges[func_name]:
-                                func_all_lines.update(range(func_start, func_end + 1))
-
-                            if not func_all_lines:
-                                continue
-
-                            # 检查该测试是否覆盖此函数的任意行
-                            covered_in_func = covered_lines & func_all_lines
-                            if covered_in_func:
-                                # 获取测试覆盖行与实际变更行的交集（仅展示用）
-                                covered_changed_lines = covered_lines & display_changed_lines
-                                func_to_tests[func_name].append((test_case, covered_in_func, covered_changed_lines))
-
-                # 选择覆盖变更函数其他行的测试（去重）
-                for changed_file, func_to_lines in changed_functions.items():
-                    for func_name in func_to_lines:
-                        if func_name in func_to_tests:
-                            for test_case, covered_in_func, covered_changed_lines in func_to_tests[func_name]:
-                                existing = [s[0] for s in func_results]
-                                if test_case not in existing and covered_in_func:
-                                    # 有变更行覆盖则展示，否则展示函数覆盖
-                                    display_lines = covered_changed_lines if covered_changed_lines else set()
-                                    func_results.append(
-                                        (
-                                            test_case,
-                                            {changed_file: display_lines},
-                                            len(display_lines) or len(covered_in_func),
-                                        )
-                                    )
-                                    print(
-                                        f"  [Function match] {test_case} covers function '{func_name}' in"
-                                        f" {changed_file}"
-                                    )
-
-                func_results.sort(key=lambda x: x[2], reverse=True)
+            func_results.sort(key=lambda x: x[2], reverse=True)
 
         # ===== 合并行级与函数级结果，去重 =====
         if line_results or func_results:
@@ -272,6 +273,32 @@ class TestSelector:
             selected.sort(key=lambda x: x[2], reverse=True)
 
         return selected, expand_reason
+
+    def _covered_changed_detail(
+        self,
+        test_case: str,
+        normalized_changed: dict[str, set[int]],
+        exclude_lines: dict[str, set[int]] | None = None,
+    ) -> tuple[dict[str, set[int]], int]:
+        """计算用例覆盖的变更行（仅用于展示与计数，不参与路由判定）。
+
+        Returns:
+            ({filepath: covered ∩ changed}, 总行数)；总行数按行号去重，与旧行为一致。
+        """
+        covered_files = self.test_case_map[test_case]["files"]
+        detail = {}
+        all_lines = set()
+        for changed_file, changed_lines in normalized_changed.items():
+            if exclude_lines:
+                changed_lines = changed_lines - exclude_lines.get(changed_file, set())
+            covered_lines = covered_files.get(changed_file)
+            if not covered_lines:
+                continue
+            intersected_lines = changed_lines & covered_lines
+            if intersected_lines:
+                detail[changed_file] = intersected_lines
+                all_lines.update(intersected_lines)
+        return detail, len(all_lines)
 
     def print_selection(
         self,

@@ -1,8 +1,9 @@
 """Python 函数解析（独立模块）。
 
-- get_function_ranges: 解析文件，返回 函数名 -> [(start_line, end_line), ...]
+- get_function_ranges: 解析文件，返回 限定函数名 -> [(start_line, end_line), ...]
+- get_covered_functions: 将覆盖行归入限定函数名
 - _get_import_lines: 获取 import 语句行号
-- get_lines_functions: 查询行号所属函数
+- get_lines_functions: 查询行号所属的限定函数名
 
 get_lines_functions 将全部函数区间展平为按起始行排序的单一区间列表，
 对每个查询行做一次线性扫描即可匹配，避免：
@@ -13,6 +14,7 @@ get_lines_functions 将全部函数区间展平为按起始行排序的单一区
 """
 
 import ast
+from bisect import bisect_left
 from collections import defaultdict
 from pathlib import Path
 
@@ -22,22 +24,74 @@ class FunctionParser:
 
     @staticmethod
     def get_function_ranges(filepath: str) -> dict[str, list[tuple[int, int]]]:
-        """
-        解析 Python 文件，返回 函数名 -> [(start_line, end_line), ...] 映射。
-        支持同名函数多次出现（返回全部匹配区间）。
-        """
-        function_ranges = defaultdict(list)
+        """解析文件，返回 限定函数名 -> [(start_line, end_line), ...]。"""
         try:
             with open(filepath, encoding="utf-8") as f:
-                tree = ast.parse(f.read(), filename=filepath)
-
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    function_ranges[node.name].append((node.lineno, node.end_lineno or node.lineno))
+                source = f.read()
         except Exception as e:
             print(f"  Warning: Failed to parse function definition {filepath}: {e}")
+            return {}
+        return FunctionParser.get_function_ranges_from_source(source, filepath)
 
+    @staticmethod
+    def get_function_ranges_from_source(source: str, filename: str = "<unknown>") -> dict[str, list[tuple[int, int]]]:
+        """从源码文本提取限定函数名及区间，限定名包含外层函数和类。"""
+        function_ranges = defaultdict(list)
+        try:
+            tree = ast.parse(source, filename=filename)
+        except Exception as e:
+            print(f"  Warning: Failed to parse function definition {filename}: {e}")
+            return function_ranges
+
+        def visit(node, parents):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.ClassDef):
+                    visit(child, parents + [child.name])
+                elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    qualified_name = ".".join(parents + [child.name])
+                    function_ranges[qualified_name].append((child.lineno, child.end_lineno or child.lineno))
+                    visit(child, parents + [child.name])
+                else:
+                    visit(child, parents)
+
+        visit(tree, [])
         return function_ranges
+
+    @staticmethod
+    def get_covered_functions(filepath: str, covered_lines: set[int]) -> dict[str, set[int]]:
+        """按构建期源码将覆盖行归入限定函数名。"""
+        try:
+            with open(filepath, encoding="utf-8") as f:
+                source = f.read()
+        except Exception as e:
+            print(f"  Warning: Failed to parse function definition {filepath}: {e}")
+            return {}
+        return FunctionParser.get_covered_functions_from_source(source, covered_lines, filepath)
+
+    @staticmethod
+    def get_covered_functions_from_source(
+        source: str,
+        covered_lines: set[int],
+        filename: str = "<unknown>",
+    ) -> dict[str, set[int]]:
+        """返回 限定函数名 -> 该函数区间内的覆盖行；模块级和类级行不归入函数。"""
+        covered_functions = {}
+        if not covered_lines:
+            return covered_functions
+
+        function_ranges = FunctionParser.get_function_ranges_from_source(source, filename)
+        sorted_lines = sorted(set(covered_lines))
+        for func_name, ranges in function_ranges.items():
+            function_lines = set()
+            for start, end in ranges:
+                index = bisect_left(sorted_lines, start)
+                for line in sorted_lines[index:]:
+                    if line > end:
+                        break
+                    function_lines.add(line)
+            if function_lines:
+                covered_functions[func_name] = function_lines
+        return covered_functions
 
     @staticmethod
     def _get_import_lines(filepath: str) -> set[int]:
@@ -64,32 +118,30 @@ class FunctionParser:
         skip_imports: bool = False,
         function_ranges: dict[str, list[tuple[int, int]]] | None = None,
     ) -> dict[int, str]:
-        """
-        查询每个行号所属的函数名（sglang 优化版：区间线性扫描 + 区间复用）。
-
-        Args:
-            filepath: 源文件路径
-            lines: 待查询的行号集合
-            skip_imports: 是否跳过 import 语句行
-            function_ranges: 预解析的函数区间（复用避免重复解析文件）；
-                None 时内部解析
-
-        Returns:
-            {行号: 函数名} 映射
-        """
-        line_to_function = {}
-        if not lines:
-            return line_to_function
-
+        """查询行号所属的限定函数名，可复用预解析区间。"""
         if function_ranges is None:
             function_ranges = FunctionParser.get_function_ranges(filepath)
-        if not function_ranges:
+        return FunctionParser._match_lines_to_functions(lines, function_ranges)
+
+    @staticmethod
+    def get_lines_functions_from_source(
+        source: str,
+        lines: set[int],
+        filename: str = "<unknown>",
+    ) -> dict[int, str]:
+        """从指定版本的源码文本查询行号所属的限定函数名。"""
+        function_ranges = FunctionParser.get_function_ranges_from_source(source, filename)
+        return FunctionParser._match_lines_to_functions(lines, function_ranges)
+
+    @staticmethod
+    def _match_lines_to_functions(
+        lines: set[int],
+        function_ranges: dict[str, list[tuple[int, int]]],
+    ) -> dict[int, str]:
+        line_to_function = {}
+        if not lines or not function_ranges:
             return line_to_function
 
-        # 将所有函数区间展平为单一区间列表并按起始行排序，
-        # 然后对每个查询行做一次线性扫描匹配。
-        # 语义保持：嵌套函数中外层起始行更小先被找到，与原始
-        # ast.walk（父节点先于子节点）的顺序一致。
         intervals = []
         for func_name, ranges in function_ranges.items():
             for start, end in ranges:

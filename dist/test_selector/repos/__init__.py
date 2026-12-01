@@ -2,6 +2,8 @@
 
 from .ascend_pytorch import AscendPytorchAdapter
 from .base import RepoAdapter
+from .mindiesd import MindieSdAdapter
+from .mindspeed import MindSpeedAdapter
 from .msmodeling import MsmodelingAdapter
 from .msmodelslim import MsmodelslimAdapter
 from .sglang import SglangAdapter
@@ -20,6 +22,8 @@ __all__ = [
     "AscendPytorchAdapter",
     "MsmodelingAdapter",
     "MsmodelslimAdapter",
+    "MindieSdAdapter",
+    "MindSpeedAdapter",
     "TransformerEngineAdapter",
     "VerlAdapter",
     "get_adapter",
@@ -35,6 +39,8 @@ _ADAPTERS = {
     "torch_npu": AscendPytorchAdapter,
     "msmodeling": MsmodelingAdapter,
     "msmodelslim": MsmodelslimAdapter,
+    "mindiesd": MindieSdAdapter,
+    "mindspeed": MindSpeedAdapter,
     "transformer_engine": TransformerEngineAdapter,
     "verl": VerlAdapter,
 }
@@ -47,7 +53,7 @@ def get_adapter(repo_name: str) -> RepoAdapter:
 
     Args:
         repo_name: 仓库名（vllm_ascend / sglang / sglang-kernel / pytorch / torch_npu /
-            msmodeling / msmodelslim / transformer_engine / verl）
+            msmodeling / msmodelslim / transformer_engine）
 
     Returns:
         RepoAdapter 实例
