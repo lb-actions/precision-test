@@ -63,12 +63,45 @@ def parse_pr_spec(pr_spec: str) -> tuple[str, str]:
     return repo, pr_num
 
 
+#: 自定义 CA 证书（PEM）路径：私有镜像 / 企业 MITM 代理场景用它信任私有 CA，
+CA_BUNDLE_ENV = "TEST_SELECTOR_CA_BUNDLE"
+#: 逃生门：显式置 1 才关闭 TLS 校验（仅限临时排障，会告警）
+INSECURE_SSL_ENV = "TEST_SELECTOR_INSECURE_SSL"
+
+
 def _ssl_context() -> ssl.SSLContext:
-    """创建不校验 SSL 证书的上下文。"""
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    """创建 SSL 上下文，默认强制校验服务端证书与主机名。
+
+    默认行为是校验证书链与 hostname（系统 CA）。需要信任私有 CA 时设置
+    TEST_SELECTOR_CA_BUNDLE 指向 PEM 文件；只有显式设置
+    TEST_SELECTOR_INSECURE_SSL=1 才关闭校验，并打印告警——关闭校验后
+    请求里的 token 会直接暴露给中间人。
+    """
+    ca_bundle = os.environ.get(CA_BUNDLE_ENV) or None
+    ctx = ssl.create_default_context(cafile=ca_bundle)
+    if os.environ.get(INSECURE_SSL_ENV) == "1":
+        print(
+            f"  WARNING: TLS certificate verification is DISABLED "
+            f"({INSECURE_SSL_ENV}=1) — requests, including auth tokens, "
+            f"can be intercepted by a MITM. Prefer {CA_BUNDLE_ENV} instead."
+        )
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
     return ctx
+
+
+def _redact(text: str) -> str:
+    """抹掉文本中可能回显的 token（异常信息可能带上完整 URL）。
+
+    所有打印异常的分支都必须经过它：urllib 的错误对象在部分路径上会
+    回显请求 URL，而 URL 里可能带 access_token。
+    """
+    text = str(text)
+    token = os.environ.get("GITCODE_TOKEN") or ""
+    if token and token in text:
+        text = text.replace(token, "***")
+    # 兜底：任何形如 access_token=xxx 的片段一律打码
+    return re.sub(r"(access_token=)[^&\s'\"]+", r"\1***", text)
 
 
 #: 配额余量告警阈值：成功响应中 X-RateLimit-Remaining 低于该值时打印
@@ -113,17 +146,18 @@ def _log_rate_limit_status(headers, token_attached: bool) -> None:
 def _gitcode_request(url: str, gitcode_token: str | None, ssl_context) -> str:
     """发起 GitCode API 请求并返回响应文本。
 
-    GitCode 认证方式：access_token 作为查询参数（与 GitHub 的 Bearer header 不同）。
+    认证方式：token 走 Authorization: Bearer 请求头（GitCode 官方支持的
+    三种认证之一），绝不拼进 URL。查询参数里的 token 会落进服务端访问
+    日志、反向代理日志和异常堆栈，等同于把长期凭证写进明文。
     """
-    # 不打印 token 值本身，仅打印是否携带，便于排查匿名请求误触发限流
+    headers = {"User-Agent": "Mozilla/5.0"}
     if gitcode_token:
+        headers["Authorization"] = f"Bearer {gitcode_token}"
+        # 不打印 token 值本身，仅打印是否携带，便于排查匿名请求误触发限流
         print(f"  GitCode API request with token: {url}")
     else:
         print(f"  WARNING: GitCode API request WITHOUT token (anonymous, low rate limit): {url}")
-    if gitcode_token:
-        separator = "&" if "?" in url else "?"
-        url = f"{url}{separator}access_token={urllib.parse.quote(gitcode_token)}"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=60, context=ssl_context) as response:
             # 成功响应也感知配额：X-RateLimit-* 头暴露余量，低余量提前告警
@@ -141,7 +175,7 @@ def _gitcode_request(url: str, gitcode_token: str | None, ssl_context) -> str:
                 f"limit={limit}, remaining={remaining}, retry_after={retry_after}s"
             )
         else:
-            print(f"  HTTP {e.code} from GitCode API: {e.reason}")
+            print(f"  HTTP {e.code} from GitCode API: {_redact(e.reason)}")
         raise
 
 
@@ -300,7 +334,7 @@ def fetch_pr_diff(pr_spec: str) -> tuple[str, Callable[[str], str]]:
             base_sha = pr_data.get("base", {}).get("sha")
             break
         except Exception as e:
-            print(f"  Attempt {attempt} failed: {e}")
+            print(f"  Attempt {attempt} failed: {_redact(e)}")
             if attempt < max_retries:
                 time.sleep(retry_wait_seconds)
     if not base_sha:
@@ -309,8 +343,10 @@ def fetch_pr_diff(pr_spec: str) -> tuple[str, Callable[[str], str]]:
 
     # 2) 获取 diff：优先公开 .diff 端点（原生 git diff，自带 rename/delete/
     #    new-file 标记，不占 REST 配额），失败兜底 /files 拼接。
-    #    token 非空时同样附加 access_token：网页域对匿名请求按 IP 限流，
-    #    runner 出口 IP 常年 429（带 token 实测可通过）
+    #    该端点在 web 域（非 API 域），只认 access_token 查询参数；token 非空
+    #    时必须附加：网页域对匿名请求按 IP 限流，runner 出口 IP 常年 429。
+    #    残余风险：查询串会进服务端/代理访问日志，故此处所有打印一律走
+    #    _redact，且 token 应使用最小权限、定期轮换的短期凭证。
     diff_url = f"https://gitcode.com/{repo}/pull/{pr_num}.diff"
     if gitcode_token:
         diff_url = f"{diff_url}?access_token={urllib.parse.quote(gitcode_token)}"
@@ -329,7 +365,7 @@ def fetch_pr_diff(pr_spec: str) -> tuple[str, Callable[[str], str]]:
             print("  Using GitCode .diff endpoint to get diff")
             break
         except Exception as e:
-            print(f"  Attempt {attempt} failed: {e}")
+            print(f"  Attempt {attempt} failed: {_redact(e)}")
             if attempt < max_retries:
                 time.sleep(retry_wait_seconds)
 
@@ -342,7 +378,7 @@ def fetch_pr_diff(pr_spec: str) -> tuple[str, Callable[[str], str]]:
                 diff_text = _build_unified_diff(files_data)
                 break
             except Exception as e:
-                print(f"  Fallback attempt {attempt}/{max_retries} failed: {e}")
+                print(f"  Fallback attempt {attempt}/{max_retries} failed: {_redact(e)}")
                 if attempt < max_retries:
                     time.sleep(retry_wait_seconds)
         if not diff_text:
@@ -361,8 +397,9 @@ def fetch_pr_diff(pr_spec: str) -> tuple[str, Callable[[str], str]]:
         GitCode raw 接口：https://raw.gitcode.com/{repo}/raw/{sha}/{path}。
         仅此单路获取；失败即退出，不允许降级：base 内容缺失会导致
         AST 分类退化（候选对两侧计入），精度无法保证。
-        token 非空时同样附加 access_token：raw 域对匿名请求限流/封锁，
-        runner 出口 IP 常年 403（带 token 实测可通过）。
+        该端点在 raw 域（非 API 域），只认 access_token 查询参数；token 非空
+        时必须附加：raw 域对匿名请求限流/封锁，runner 出口 IP 常年 403。
+        残余风险与 .diff 端点相同：所有打印走 _redact，token 用短期最小权限凭证。
         """
         raw_url = f"https://raw.gitcode.com/{repo}/raw/{base_sha}/{urllib.parse.quote(path)}"
         if gitcode_token:
@@ -376,7 +413,7 @@ def fetch_pr_diff(pr_spec: str) -> tuple[str, Callable[[str], str]]:
                 with urllib.request.urlopen(req, timeout=30, context=ssl_context) as response:
                     return response.read().decode("utf-8", errors="replace")
             except Exception as e:
-                print(f"  Attempt {attempt}/{max_retries} to fetch base content for {path} failed: {e}")
+                print(f"  Attempt {attempt}/{max_retries} to fetch base content for {path} failed: {_redact(e)}")
                 if attempt < max_retries:
                     time.sleep(retry_wait_seconds)
         print(f"  Error: failed to fetch base content for {path} after all attempts, exiting")

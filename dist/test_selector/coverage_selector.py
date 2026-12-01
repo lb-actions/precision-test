@@ -30,6 +30,62 @@ def _long_path(p) -> str:
     return s
 
 
+#: 旧版 Map 的 functions 里可能用到的函数名字段（对象列表形态）
+_FUNCTION_NAME_KEYS = ("name", "func", "function", "qualified_name", "qualified")
+
+
+def _name_from_object(item: dict) -> str | None:
+    """从单个函数对象（{"name": "Class.method", ...}）中取函数名。"""
+    for key in _FUNCTION_NAME_KEYS:
+        name = item.get(key)
+        if isinstance(name, str) and name:
+            return name
+    return None
+
+
+def normalize_function_names(value) -> set[str]:
+    """把单个文件的 functions 值归一化为限定函数名集合。
+
+    支持的历史结构：
+    - 当前版本：["Class.method", ...]
+    - 行号版（旧）：{"Class.method": [行号, ...]}，只取键（行号由 files 提供）
+    - 对象列表：[{"name": "Class.method", ...}] 或混合字符串
+    - 单个对象：{"name": "Class.method", "lines": [...]}
+    无法识别的结构返回空集合：函数级匹配自动降级，不影响行级/文件级匹配。
+    """
+    if isinstance(value, str):
+        return {value} if value else set()
+    if isinstance(value, dict):
+        name = _name_from_object(value)
+        if name:
+            return {name}
+        return {key for key in value if isinstance(key, str) and key}
+    if isinstance(value, (list, tuple, set)):
+        names = set()
+        for item in value:
+            if isinstance(item, str):
+                if item:
+                    names.add(item)
+            elif isinstance(item, dict):
+                name = _name_from_object(item)
+                if name:
+                    names.add(name)
+        return names
+    return set()
+
+
+def normalize_functions(raw) -> dict[str, set[str]]:
+    """把任意历史版本的 functions 结构归一化为 {相对文件路径: {限定函数名}}。"""
+    if not isinstance(raw, dict):
+        return {}
+    normalized = {}
+    for filepath, value in raw.items():
+        names = normalize_function_names(value)
+        if names:
+            normalized[filepath] = names
+    return normalized
+
+
 class CoverageSelector:
     """基于覆盖率的测试选择器（负责构建 test_case_map）。"""
 
@@ -241,11 +297,16 @@ class CoverageSelector:
         """保存测试用例映射到文件"""
         serializable_map = {}
         for test_case, data in self.test_case_map.items():
+            files = data["files"]
             serializable_map[test_case] = {
-                "files": {k: list(v) for k, v in data["files"].items()},
-                "functions": {filepath: sorted(functions) for filepath, functions in data["functions"].items()},
-                "file_count": data["file_count"],
-                "line_count": data["line_count"],
+                "files": {k: list(v) for k, v in files.items()},
+                "functions": {
+                    filepath: sorted(functions)
+                    for filepath, functions in normalize_functions(data.get("functions")).items()
+                },
+                # 统计字段缺省时按 files 推导，兼容手工构造的 Map
+                "file_count": data.get("file_count", len(files)),
+                "line_count": data.get("line_count", sum(len(lines) for lines in files.values())),
             }
 
         with open(output_path, "w", encoding="utf-8", newline="\n") as f:
@@ -259,13 +320,24 @@ class CoverageSelector:
             serializable_map = json.load(f)
 
         self.test_case_map = {}
+        legacy_without_functions = 0
         for test_case, data in serializable_map.items():
+            files = {k: set(v) for k, v in data.get("files", {}).items()}
+            # 兼容旧格式：无 functions 键 / {函数名: 行号列表} / [{"name": ...}]
+            functions = normalize_functions(data.get("functions"))
+            if "functions" not in data:
+                legacy_without_functions += 1
             self.test_case_map[test_case] = {
-                "files": {k: set(v) for k, v in data["files"].items()},
-                # 兼容旧格式：值若为 {函数名: 行号列表}，set() 取键即函数名集合
-                "functions": {filepath: set(functions) for filepath, functions in data["functions"].items()},
-                "file_count": data["file_count"],
-                "line_count": data["line_count"],
+                "files": files,
+                "functions": functions,
+                # 旧 Map 可能缺统计字段，按 files 推导兜底
+                "file_count": data.get("file_count", len(files)),
+                "line_count": data.get("line_count", sum(len(lines) for lines in files.values())),
             }
         print(f"Loaded {len(self.test_case_map)} test case mappings from {input_path}")
+        if legacy_without_functions:
+            print(
+                f"  Warning: {legacy_without_functions} legacy entries have no 'functions' field;"
+                " function-level match disabled for them (line/file match still works)"
+            )
         return self.test_case_map

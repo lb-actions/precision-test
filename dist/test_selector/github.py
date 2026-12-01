@@ -60,11 +60,30 @@ def _github_request(url: str, github_token: str | None, accept: str = "applicati
     return urllib.request.Request(url, headers=headers)
 
 
+#: 自定义 CA 证书（PEM）路径：私有镜像 / 企业 MITM 代理场景用它信任私有 CA，
+CA_BUNDLE_ENV = "TEST_SELECTOR_CA_BUNDLE"
+#: 逃生门：显式置 1 才关闭 TLS 校验（仅限临时排障，会告警）
+INSECURE_SSL_ENV = "TEST_SELECTOR_INSECURE_SSL"
+
+
 def _ssl_context() -> ssl.SSLContext:
-    """创建不校验 SSL 证书的上下文。"""
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    """创建 SSL 上下文，默认强制校验服务端证书与主机名。
+
+    默认行为是校验证书链与 hostname（系统 CA）。需要信任私有 CA 时设置
+    TEST_SELECTOR_CA_BUNDLE 指向 PEM 文件；只有显式设置
+    TEST_SELECTOR_INSECURE_SSL=1 才关闭校验，并打印告警——关闭校验后
+    Authorization 头里的 token 会直接暴露给中间人。
+    """
+    ca_bundle = os.environ.get(CA_BUNDLE_ENV) or None
+    ctx = ssl.create_default_context(cafile=ca_bundle)
+    if os.environ.get(INSECURE_SSL_ENV) == "1":
+        print(
+            f"  WARNING: TLS certificate verification is DISABLED "
+            f"({INSECURE_SSL_ENV}=1) — requests, including the Authorization "
+            f"token, can be intercepted by a MITM. Prefer {CA_BUNDLE_ENV} instead."
+        )
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
     return ctx
 
 

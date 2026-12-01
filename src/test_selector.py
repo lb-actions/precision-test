@@ -12,14 +12,38 @@ from collections import defaultdict
 from pathlib import Path
 
 from .function_parser import FunctionParser
+from .coverage_selector import normalize_functions
 from .repos.base import RepoAdapter
+
+
+def _normalize_map_functions(test_case_map: dict) -> dict:
+    """兼容旧 Map 结构：把每条用例的 functions 归一化为 {文件: {限定函数名}}。
+
+    load_map() 加载时已做同样处理，这里兜底“外部 json.load 后直接注入”的场景：
+    - 无 functions 键 -> 空映射（函数级匹配降级，行级/文件级照常）
+    - {函数名: [行号...]} 行号版 -> 取键
+    - [{"name": ...}] 对象列表 -> 取 name 字段
+    """
+    if not isinstance(test_case_map, dict):
+        return test_case_map
+    for data in test_case_map.values():
+        if not isinstance(data, dict):
+            continue
+        raw = data.get("functions")
+        already_normalized = isinstance(raw, dict) and all(
+            isinstance(names, (set, frozenset)) and all(isinstance(name, str) for name in names)
+            for names in raw.values()
+        )
+        if not already_normalized:
+            data["functions"] = normalize_functions(raw)
+    return test_case_map
 
 
 class TestSelector:
     """测试选择器 - 根据代码变更选择要运行的测试用例（行级/函数级粒度）"""
 
     def __init__(self, test_case_map: dict, adapter: RepoAdapter):
-        self.test_case_map = test_case_map
+        self.test_case_map = _normalize_map_functions(test_case_map)
         self.adapter = adapter
 
     def select_tests(
