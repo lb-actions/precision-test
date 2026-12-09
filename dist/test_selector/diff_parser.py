@@ -16,9 +16,8 @@
 """
 
 import ast
+import re
 import textwrap
-
-import regex as re
 
 _HUNK_RE = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _DEF_RE = re.compile(r"(async\s+def|def|class)\s")

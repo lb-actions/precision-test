@@ -10,6 +10,7 @@
 
 from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
+import re
 
 from .base import RepoAdapter
 
@@ -66,8 +67,6 @@ class VllmAscendAdapter(RepoAdapter):
 
     def has_full_suite_changes(self, diff_content: str) -> bool:
         """vllm: csrc 目录（非 .md）变更触发全量测试套件。"""
-        import regex as re
-
         # 匹配 +++ b/csrc/xxx.cpp 或 --- a/csrc/xxx.cpp，排除 .md 变更
         csrc_pattern = re.compile(
             r"^(?:\+{3} [ab]/|-{3} a/)csrc/(?!.*\.md$)",

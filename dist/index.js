@@ -525,7 +525,6 @@ async function downloadAppendTable(obs) {
  * Execute precision test selector.
  */
 async function runPrecisionTest(params) {
-    const venvPath = path.join(os.tmpdir(), `precision_test_venv_${process.pid}`);
     // The bundled Python package lives next to this script at dist/test_selector/.
     const packageDir = path.resolve(__dirname, "test_selector");
     const distDir = path.resolve(__dirname);
@@ -533,20 +532,13 @@ async function runPrecisionTest(params) {
     const outputFile = path.join(distDir, "recommended_pytest_paths.txt");
     // Mirror into the workspace so subsequent workflow steps can read it.
     const workspaceOutput = path.join(process.cwd(), "recommended_pytest_paths.txt");
-    let pythonCommand = "python3";
-    let pipCommand = "pip3";
+    // The selector package is stdlib-only, so the runner's python3 is used
+    // directly (no venv, no pip) — keeps the action usable on minimal images.
+    const pythonCommand = "python3";
     try {
         if (!fs.existsSync(packageDir)) {
             throw new Error(`Python package not found at ${packageDir}`);
         }
-        // Create virtual environment (60s timeout to prevent hanging).
-        console.log("Creating virtual environment...");
-        await execWithTimeout("python3", ["-m", "venv", venvPath], { silent: true }, 60000);
-        pythonCommand = path.join(venvPath, "bin", "python");
-        pipCommand = path.join(venvPath, "bin", "pip");
-        // Install regex dependency (60s timeout).
-        console.log("Installing dependencies...");
-        await execWithTimeout(pipCommand, ["install", "regex", "-q"], { silent: true }, 60000);
         // Build command arguments for `python -m test_selector ...`.
         const args = ["-m", "test_selector", "--repo", params.repo];
         if (params.githubPr) {
