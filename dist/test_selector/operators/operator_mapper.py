@@ -14,7 +14,7 @@
 
 
 仅依赖标准库，可独立调用：
-    python -m test_selector.operator_mapper --repo-root /path/to/sgl-kernel-npu --output operator_map.json
+    python -m test_selector.operators.operator_mapper --repo-root /path/to/sgl-kernel-npu --output operator_map.json
 """
 
 import argparse

@@ -2,7 +2,6 @@
 
 - 新/修改的测试文件：逐行解析 diff，匹配规则由仓库适配器提供
 - 删除的测试文件：逐行解析 diff 中的 '--- a/...' + '+++ /dev/null' 对
-- 全量触发变更（如 vllm 的 csrc 目录）：委托仓库适配器判断
 
 测试文件匹配规则通过 adapter.is_test_file() 提供，公共逻辑与仓库规则解耦。
 """
@@ -86,16 +85,3 @@ def get_deleted_test_files_from_pr(diff_content: str, adapter: "RepoAdapter") ->
         print(f"  Found {len(deleted_test_files)} deleted test file(s): {deleted_test_files}")
 
     return deleted_test_files
-
-
-def has_full_suite_changes(diff_content: str, adapter: "RepoAdapter") -> bool:
-    """判断 PR diff 是否包含触发全量测试套件的变更（如 vllm 的 csrc 目录）。
-
-    Args:
-        diff_content: PR diff 文本内容
-        adapter: 仓库适配器
-
-    Returns:
-        True 表示应运行全量测试套件
-    """
-    return adapter.has_full_suite_changes(diff_content)

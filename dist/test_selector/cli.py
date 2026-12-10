@@ -4,7 +4,8 @@
 - 路径解析/输出位置：相对路径基于仓库根目录，绝对路径保持原样
 - CLI 参数：adapter 提供默认值，参数统一（--repo 选择仓库适配器）
 - 粒度开关：--enable/--disable-line-match、--enable/--disable-function-match，disable 优先
-- 全量测试触发：adapter.has_full_suite_changes（如 vllm 的 csrc 检查）
+- csrc 算子映射：adapter.supports_cpp_operator_mapping()（vllm-ascend 走算子粒度）
+- triton 算子映射：adapter.supports_triton_operator_mapping()（静态调用图）
 - 测试文件提取：pr_detector 公共模块（逐行解析 + adapter.is_test_file）
 - PR 拉取：github / gitcode 公共模块
 
@@ -20,7 +21,9 @@ import re
 from pathlib import Path
 
 from . import github, gitcode, pr_detector
-from . import operator_mapper
+from .operators import operator_mapper
+from .operators import vllm_cpp_operator_map
+from .operators import vllm_operator_map
 from .change_detector import CodeChangeDetector
 from .coverage_selector import CoverageSelector
 from .repos import AVAILABLE_REPOS, get_adapter
@@ -34,6 +37,31 @@ def _resolve_abs(base: Path, p: str) -> Path:
     """相对路径基于 base 解析，绝对路径保持原样。"""
     path = Path(p)
     return path if path.is_absolute() else base / path
+
+
+def _filter_diff_for_paths(diff_content: str, prefixes: tuple[str, ...]) -> str:
+    """从 unified diff 中只保留路径以任一 prefix 开头的文件块。
+
+    用途：triton 算子静态映射只关心算子源码目录，测试文件/文档等变更交由
+    覆盖率链路处理，避免静态索引为无关文件白跑一遍。
+    """
+    if not prefixes:
+        return ""
+    kept: list[str] = []
+    keep = False
+    for line in diff_content.split("\n"):
+        if line.startswith("diff --git "):
+            # 形如 "diff --git a/<path> b/<path>"
+            parts = line.split()
+            path = ""
+            for token in parts[2:]:
+                if token.startswith("a/") or token.startswith("b/"):
+                    path = token[2:]
+                    break
+            keep = any(path.startswith(prefix) for prefix in prefixes)
+        if keep:
+            kept.append(line)
+    return "\n".join(kept)
 
 
 def build_parser(adapter, default_repo: str) -> argparse.ArgumentParser:
@@ -179,8 +207,7 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
         changed_files_with_lines = change_detector.detect_changes_by_comparison()
         print(f"Detected {len(changed_files_with_lines)} changed files")
 
-    # ===== Action 1: Extract new/deleted test files & full-suite changes =====
-    has_full_suite = False
+    # ===== Action 1: Extract new/deleted test files =====
     new_test_files: list[str] = []
     deleted_test_files: list[str] = []
     if diff_file:
@@ -196,134 +223,194 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
             adapter.normalize_recommended_name(p)
             for p in pr_detector.get_deleted_test_files_from_pr(diff_content, adapter)
         ]
-        has_full_suite = pr_detector.has_full_suite_changes(diff_content, adapter)
 
-    # ===== Action 1b: 非 Markdown csrc 变更 -> 实时构建内存映射（sglang-kernel）=====
+    # ===== Action 1b: 非 Markdown csrc 变更 -> 实时构建内存映射 =====
+    #   sglang-kernel: operator_mapper（分散式注册 + include 依赖图）
+    #   vllm-ascend:   vllm_cpp_operator_map（集中式 ops.impl + 文件名约定）
     csrc_selected: list[str] = []
-    if diff_file and adapter.repo_name == "sgl_kernel_npu":
+    csrc_files: list[str] = []
+    if diff_file:
+        # a/ 与 b/ 都扫：被删除的文件只在 --- a/ 侧出现
         csrc_files = sorted({
             path
             for path in re.findall(r"(?:^|\s)(?:a|b)/(csrc/[^\s]+)", diff_content, flags=re.M)
             if not path.lower().endswith(".md")
         })
-        if csrc_files:
-            if not args.operator_repo_root:
-                print("Error: --operator-repo-root is required for real-time csrc operator mapping")
-                exit(1)
-            repo_root = _resolve_abs(BASE_DIR, args.operator_repo_root)
-            print(f"\n=== Building Real-Time CSRC Operator Mapping ({len(csrc_files)} changed files) ===")
-            op_map = operator_mapper.build_operator_map(repo_root)
-            selection = operator_mapper.select_tests_for_files(op_map, csrc_files)
-            for f, tests in selection.items():
-                if tests:
-                    print(f"  {f}: {len(tests)} tests")
-                    csrc_selected.extend(tests)
-                else:
-                    print(f"  {f}: (INFRA, no tests)")
+    if csrc_files and adapter.repo_name == "sgl_kernel_npu":
+        if not args.operator_repo_root:
+            print("Error: --operator-repo-root is required for real-time csrc operator mapping")
+            exit(1)
+        repo_root = _resolve_abs(BASE_DIR, args.operator_repo_root)
+        print(f"\n=== Building Real-Time CSRC Operator Mapping ({len(csrc_files)} changed files) ===")
+        op_map = operator_mapper.build_operator_map(repo_root)
+        selection = operator_mapper.select_tests_for_files(op_map, csrc_files)
+        for f, tests in selection.items():
+            if tests:
+                print(f"  {f}: {len(tests)} tests")
+                csrc_selected.extend(tests)
+            else:
+                print(f"  {f}: (INFRA, no tests)")
+        csrc_selected = sorted(set(csrc_selected))
+        print(f"  -> {len(csrc_selected)} tests from csrc operator mapping")
+    elif csrc_files and adapter.supports_cpp_operator_mapping():
+        if not args.operator_repo_root:
+            print("Error: --operator-repo-root is required for real-time csrc operator mapping")
+            exit(1)
+        repo_root = _resolve_abs(BASE_DIR, args.operator_repo_root)
+        test_roots = adapter.cpp_operator_test_roots()
+        print(f"\n=== Building Real-Time CSRC Operator Mapping ({len(csrc_files)} changed files) ===")
+        cpp_map = vllm_cpp_operator_map.build_cpp_operator_map(repo_root, test_roots)
+        selection = vllm_cpp_operator_map.select_tests_for_csrc_files(cpp_map, csrc_files)
+        for f in csrc_files:
+            entry = selection.get(f)
+            if not entry:
+                print(f"  {f}: (no operator attributed)")
+                continue
+            print(f"  {f}: operators={entry['operators']}")
+            if entry["tests"]:
+                print(f"      -> {len(entry['tests'])} tests")
+                csrc_selected.extend(entry["tests"])
+            else:
+                print("      -> (0 tests: no test_<op>.py and no tests/ caller)")
+        csrc_selected = sorted(set(csrc_selected))
+        print(f"  -> {len(csrc_selected)} tests from csrc operator mapping")
+
+    # ===== Action 1c: vllm-ascend Python 侧 @triton.jit 算子选测 =====
+    #   覆盖率数据看不到 csrc/ 之外的非产品路径改动时，用静态调用图兜底：
+    #   变更行 -> 归属函数 -> 正向 BFS 找算子 -> 反向 BFS 找测试。
+    #   只处理 triton_operator_roots()（vllm_ascend/）下的变更，与 Action 1b
+    #   的 csrc/ 分流互不重叠；Action 2 的覆盖率匹配同样作用于 vllm_ascend/，
+    #   两路结果在 Merge 阶段合并去重。
+    #   独立于 csrc 是否变更：纯 Python 变更的 PR 也要走 triton 映射。
+    if diff_file and adapter.supports_triton_operator_mapping():
+        if not args.operator_repo_root:
+            print("Error: --operator-repo-root is required for triton operator mapping")
+            exit(1)
+        repo_root = _resolve_abs(BASE_DIR, args.operator_repo_root)
+        triton_roots = adapter.triton_operator_roots()
+        triton_diff = _filter_diff_for_paths(diff_content, triton_roots)
+        if triton_diff:
+            print(f"\n=== Selecting Tests via Triton Operator Static Mapping (roots: {', '.join(triton_roots)}) ===")
+            triton_result = vllm_operator_map.select_tests_for_diff(
+                repo_root, triton_diff, Path(adapter.triton_operator_test_root())
+            )
+            print(
+                f"  changed_files={len(triton_result['changed_files'])} "
+                f"attributed_operators={sum(len(v) for v in triton_result['operators'].values())} "
+                f"file_level_fallback={len(triton_result['file_level_fallback'])}"
+            )
+            triton_selected = [
+                item for item in triton_result["selected_tests"]
+                if item not in set(csrc_selected)
+            ]
+            csrc_selected.extend(triton_selected)
             csrc_selected = sorted(set(csrc_selected))
-            print(f"  -> {len(csrc_selected)} tests from csrc operator mapping")
+            print(f"  -> {len(triton_result['selected_tests'])} tests from triton operator mapping")
+        else:
+            print(f"\n=== No changes under {', '.join(triton_roots)}, skipping triton operator mapping ===")
 
 
     # ===== Action 2: Detect Python product code changes -> Precision matching =====
+    #   按变更目录分流：
+    #   - csrc/ 变更        -> 已由 Action 1b 静态算子映射处理
+    #   - vllm_ascend/ 变更 -> 本阶段覆盖率精准匹配（+ Action 1c triton 静态映射）
+    #   一个 PR 可能同时含两类变更，两路都要跑。
     selected: list[tuple[str, dict, int]] = []
     expand_reason = ""
 
-    if has_full_suite:
-        # 全量触发变更（如 vllm 的 csrc 目录），由 adapter 判断
-        print("\n=== Full-Suite Changes Detected - Running Full Test Suite ===")
+    # ===== Action 2: Detect Python product code changes -> Precision matching =====
+    #   按变更目录分流：
+    #   - csrc/ 变更        -> 已由 Action 1b 静态算子映射处理
+    #   - vllm_ascend/ 变更 -> 本阶段覆盖率精准匹配（+ Action 1c triton 静态映射）
+    #   一个 PR 可能同时含两类变更，两路都要跑。
+    renames: dict[str, str] = {}
+    deleted_files: list[str] = []
+    if diff_file:
+        changed_files_with_lines, renames, deleted_files = change_detector.parse_pr_diff_file(
+            diff_file, base_content_getter=base_content_getter
+        )
+        print(f"Parsed {len(changed_files_with_lines)} changed files:")
+        for file_path, line_set in changed_files_with_lines.items():
+            print(f"  {adapter.repo_name}/{file_path}: {TestSelector._format_line_range(list(line_set))}")
+
+        # detect_renames already filters to product code prefix only
+        if renames:
+            print(f"\n=== Detected {len(renames)} Product Code Renamed File(s) - Using File-Level Matching ===")
+            for old_path, new_path in renames.items():
+                print(f"  {old_path} -> {new_path}")
+
+        if deleted_files:
+            print(
+                f"\n=== Detected {len(deleted_files)} Product Code Deleted File(s) - Using File-Level Matching ==="
+            )
+            for path in deleted_files:
+                print(f"  {path}")
+
+    if changed_files_with_lines or renames or deleted_files:
+        # Select test cases by precision matching
+        print("\n=== Selecting Affected Test Cases ===")
+        test_selector = TestSelector(selector.test_case_map, adapter)
+
+        # Renamed/deleted files are already excluded from changed_files by
+        # parse_git_diff; they are matched at file level below
+        normal_files = changed_files_with_lines
+
+        # Process normal files with precision matching
+        if normal_files:
+            selected, expand_reason = test_selector.select_tests(
+                normal_files,
+                min_affected_lines=args.min_affected,
+                source_dir=str(source_dir),
+                enable_line_match=args.enable_line_match,
+                enable_function_match=args.enable_function_match,
+                enable_file_match=False,  # File-level matching reserved for renamed/deleted files only
+                enable_skip_imports=args.skip_imports,
+                enable_dedup=args.dedup,
+                base_content_getter=base_content_getter,
+            )
+
+        # Process renamed/deleted files: file-level matching with the base path
+        file_level_paths = [(p, f"{p} -> {n}") for p, n in renames.items()]
+        file_level_paths += [(p, p) for p in deleted_files]
+        for path, label in file_level_paths:
+            fl_selected, fl_expand = test_selector.select_tests(
+                {path: set()},
+                min_affected_lines=args.min_affected,
+                source_dir=str(source_dir),
+                enable_line_match=False,  # Disable line match for file-level matching
+                enable_function_match=False,  # Disable function match for file-level matching
+                enable_file_match=True,  # Enable file match for renamed/deleted files
+                enable_skip_imports=args.skip_imports,
+                enable_dedup=args.dedup,
+            )
+            selected.extend(fl_selected)
+            expand_reason += fl_expand
+            # Print file-level matched test cases (even when empty, for diagnosis)
+            print(f"\n=== File-Level Matched Tests for {label} ===")
+            if fl_selected:
+                for test_name, _, _ in fl_selected:
+                    print(f"  {test_name}")
+            else:
+                print("  (0 tests matched: no coverage data for this path in test_case_map)")
+
+        # Deduplicate
+        seen = set()
+        deduped = []
+        for item in selected:
+            if item[0] not in seen:
+                seen.add(item[0])
+                deduped.append(item)
+        selected = deduped
+
+        test_selector.print_selection(
+            selected, changed_files_with_lines, min_affected_lines=args.min_affected, expand_reason=expand_reason
+        )
     else:
-        renames: dict[str, str] = {}
-        deleted_files: list[str] = []
-        if diff_file:
-            changed_files_with_lines, renames, deleted_files = change_detector.parse_pr_diff_file(
-                diff_file, base_content_getter=base_content_getter
-            )
-            print(f"Parsed {len(changed_files_with_lines)} changed files:")
-            for file_path, line_set in changed_files_with_lines.items():
-                print(f"  {adapter.repo_name}/{file_path}: {TestSelector._format_line_range(list(line_set))}")
-
-            # detect_renames already filters to product code prefix only
-            if renames:
-                print(f"\n=== Detected {len(renames)} Product Code Renamed File(s) - Using File-Level Matching ===")
-                for old_path, new_path in renames.items():
-                    print(f"  {old_path} -> {new_path}")
-
-            if deleted_files:
-                print(
-                    f"\n=== Detected {len(deleted_files)} Product Code Deleted File(s) - Using File-Level Matching ==="
-                )
-                for path in deleted_files:
-                    print(f"  {path}")
-
-        if changed_files_with_lines or renames or deleted_files:
-            # Select test cases by precision matching
-            print("\n=== Selecting Affected Test Cases ===")
-            test_selector = TestSelector(selector.test_case_map, adapter)
-
-            # Renamed/deleted files are already excluded from changed_files by
-            # parse_git_diff; they are matched at file level below
-            normal_files = changed_files_with_lines
-
-            # Process normal files with precision matching
-            if normal_files:
-                selected, expand_reason = test_selector.select_tests(
-                    normal_files,
-                    min_affected_lines=args.min_affected,
-                    source_dir=str(source_dir),
-                    enable_line_match=args.enable_line_match,
-                    enable_function_match=args.enable_function_match,
-                    enable_file_match=False,  # File-level matching reserved for renamed/deleted files only
-                    enable_skip_imports=args.skip_imports,
-                    enable_dedup=args.dedup,
-                    base_content_getter=base_content_getter,
-                )
-
-            # Process renamed/deleted files: file-level matching with the base path
-            file_level_paths = [(p, f"{p} -> {n}") for p, n in renames.items()]
-            file_level_paths += [(p, p) for p in deleted_files]
-            for path, label in file_level_paths:
-                fl_selected, fl_expand = test_selector.select_tests(
-                    {path: set()},
-                    min_affected_lines=args.min_affected,
-                    source_dir=str(source_dir),
-                    enable_line_match=False,  # Disable line match for file-level matching
-                    enable_function_match=False,  # Disable function match for file-level matching
-                    enable_file_match=True,  # Enable file match for renamed/deleted files
-                    enable_skip_imports=args.skip_imports,
-                    enable_dedup=args.dedup,
-                )
-                selected.extend(fl_selected)
-                expand_reason += fl_expand
-                # Print file-level matched test cases (even when empty, for diagnosis)
-                print(f"\n=== File-Level Matched Tests for {label} ===")
-                if fl_selected:
-                    for test_name, _, _ in fl_selected:
-                        print(f"  {test_name}")
-                else:
-                    print("  (0 tests matched: no coverage data for this path in test_case_map)")
-
-            # Deduplicate
-            seen = set()
-            deduped = []
-            for item in selected:
-                if item[0] not in seen:
-                    seen.add(item[0])
-                    deduped.append(item)
-            selected = deduped
-
-            test_selector.print_selection(
-                selected, changed_files_with_lines, min_affected_lines=args.min_affected, expand_reason=expand_reason
-            )
-        else:
-            print("\n=== No product source code changes found ===")
+        print("\n=== No product source code changes found ===")
 
     # ===== Merge results =====
-    # Base set: full suite for full-suite changes, otherwise use precision results
-    if has_full_suite:
-        base_selected = [(test_name, {}, 0) for test_name in selector.test_case_map]
-        print(f"\n=== Full Test Suite: {len(base_selected)} tests ===")
-    else:
-        base_selected = selected
+    # Base set: 覆盖率精准匹配结果（csrc / triton 算子映射结果在下方并入）
+    base_selected = selected
 
     # Merge csrc operator mapping results
     if csrc_selected:

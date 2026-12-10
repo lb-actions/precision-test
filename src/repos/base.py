@@ -57,12 +57,37 @@ class RepoAdapter(ABC):
         """判断一个仓库内路径是否是应纳入 PR 检测的测试文件。"""
         raise NotImplementedError
 
-    def has_full_suite_changes(self, diff_content: str) -> bool:
-        """diff 中是否存在触发全量测试套件的变更（如 vllm 的 csrc 目录）。
+    # ------------------------------------------------------------------
+    # csrc 算子映射（可选能力）
+    # ------------------------------------------------------------------
+    def supports_cpp_operator_mapping(self) -> bool:
+        """是否支持 csrc -> 算子 -> 测试 的静态映射。
 
-        默认返回 False（不触发全量测试）；需要全量触发的仓库覆写此方法。
+        默认 False：未实现该能力的仓库对 csrc 变更不做算子粒度召回
+        （csrc 变更不参与 Python 覆盖率匹配，自然无测试选中）。
+        实现该能力的仓库覆写返回 True，并由 cli 调用 operators.vllm_cpp_operator_map。
         """
         return False
+
+    def cpp_operator_test_roots(self) -> tuple[str, ...]:
+        """查找 test_<算子名>.py 的测试根目录（仅 supports_cpp_operator_mapping 时生效）。"""
+        return ()
+
+    def supports_triton_operator_mapping(self) -> bool:
+        """是否支持 Python 侧 @triton.jit 算子的静态调用图选测。
+
+        默认 False。实现该能力的仓库由 cli 调用 operators.vllm_operator_map，
+        覆盖「变更行 -> 归属函数 -> 算子 -> 测试」全链路。
+        """
+        return False
+
+    def triton_operator_roots(self) -> tuple[str, ...]:
+        """参与 triton 算子静态索引的源码根目录（仅 supports_triton_operator_mapping 时生效）。"""
+        return ()
+
+    def triton_operator_test_root(self) -> str:
+        """triton 算子映射的测试根目录（仅 supports_triton_operator_mapping 时生效）。"""
+        return ""
 
     def normalize_recommended_name(self, name: str) -> str:
         """规范化新/删除测试文件加入推荐列表时的条目名（默认原样）。

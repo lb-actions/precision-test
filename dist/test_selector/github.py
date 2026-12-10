@@ -40,7 +40,16 @@ def parse_pr_spec(pr_spec: str) -> tuple[str, str]:
             result = subprocess.run(["git", "remote", "get-url", "origin"], capture_output=True, text=True)
             if result.returncode == 0:
                 url = result.stdout.strip()
-                if "github.com" in url:
+                # 校验解析出的主机名，而非做子串匹配：伪造的
+                # "https://evil.example/github.com/..." 必须被拒绝，否则会带着
+                # GITHUB_TOKEN 去请求攻击者指定的仓库路径。
+                # SSH remote（"git@github.com:owner/repo.git"）没有 URL scheme，
+                # 需从 user@host 部分还原主机名。
+                if url.startswith("git@"):
+                    host = url.split("@", 1)[1].split(":", 1)[0]
+                else:
+                    host = urllib.parse.urlparse(url).hostname or ""
+                if host == "github.com" or host.endswith(".github.com"):
                     match = re.search(r"github\.com[/:]([^/]+/[^/]+?)(?:\.git)?$", url)
                     if match:
                         repo = match.group(1)
@@ -54,7 +63,12 @@ def parse_pr_spec(pr_spec: str) -> tuple[str, str]:
 
 def _github_request(url: str, github_token: str | None, accept: str = "application/vnd.github.v3+json") -> urllib.request.Request:
     """构造带认证头的 GitHub API 请求。"""
-    headers = {"User-Agent": "test-selector/1.0", "Accept": accept}
+    headers = {
+        "User-Agent": "test-selector/1.0",
+        "Accept": accept,
+        # 锁定 API 版本，避免 GitHub 未来默认版本变更导致响应格式不一致
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
     if github_token:
         headers["Authorization"] = f"Bearer {github_token}"
     return urllib.request.Request(url, headers=headers)
