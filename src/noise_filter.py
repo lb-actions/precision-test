@@ -8,7 +8,8 @@
 4. docstring 行
 5. 空白行（覆盖率的控制流节点，如 if/return 后的块边界）
 
-带文件级缓存（_noise_lines_cache），同一文件只解析一次。
+带文件级缓存（_noise_lines_cache），同一文件只解析一次；
+单次解析内部共享同一棵 AST，避免各噪音类别重复读盘与 ast.parse。
 """
 
 import ast
@@ -34,14 +35,15 @@ class NoiseFilter:
         Returns:
             函数定义发生处的行号集合
         """
+        return self._function_def_lines_from(*self._load(filepath))
+
+    @staticmethod
+    def _function_def_lines_from(tree: ast.AST | None, lines: list[str]) -> set[int]:
+        """从已解析的 AST 与源码行提取函数定义行号。"""
         def_lines = set()
+        if tree is None:
+            return def_lines
         try:
-            with open(filepath, encoding="utf-8") as f:
-                source = f.read()
-                lines = source.splitlines()
-
-            tree = ast.parse(source, filename=filepath)
-
             TARGET_DECORATORS = {"staticmethod", "classmethod", "property"}
             for node in ast.walk(tree):
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -89,11 +91,16 @@ class NoiseFilter:
         Returns:
             类定义发生处的行号集合
         """
-        class_lines = set()
-        try:
-            with open(filepath, encoding="utf-8") as f:
-                tree = ast.parse(f.read(), filename=filepath)
+        tree, _ = self._load(filepath)
+        return self._class_def_lines_from(tree)
 
+    @staticmethod
+    def _class_def_lines_from(tree: ast.AST | None) -> set[int]:
+        """从已解析的 AST 提取类定义行号。"""
+        class_lines = set()
+        if tree is None:
+            return class_lines
+        try:
             for node in ast.walk(tree):
                 if isinstance(node, ast.ClassDef):
                     class_lines.add(node.lineno)
@@ -113,11 +120,16 @@ class NoiseFilter:
         Returns:
             docstring 发生处的行号集合
         """
-        docstring_lines = set()
-        try:
-            with open(filepath, encoding="utf-8") as f:
-                tree = ast.parse(f.read(), filename=filepath)
+        tree, _ = self._load(filepath)
+        return self._docstring_lines_from(tree)
 
+    @staticmethod
+    def _docstring_lines_from(tree: ast.AST | None) -> set[int]:
+        """从已解析的 AST 提取 docstring 行号。"""
+        docstring_lines = set()
+        if tree is None:
+            return docstring_lines
+        try:
             # 模块级 docstring
             if tree.body and isinstance(tree.body[0], ast.Expr) and isinstance(tree.body[0].value, ast.Constant):
                 docstring_lines.add(tree.body[0].lineno)
@@ -149,13 +161,16 @@ class NoiseFilter:
         Returns:
             `__all__` 赋值发生处的行号集合
         """
+        tree, _ = self._load(filepath)
+        return self._all_lines_from(tree)
+
+    @staticmethod
+    def _all_lines_from(tree: ast.AST | None) -> set[int]:
+        """从已解析的 AST 提取模块级 `__all__` 赋值行号。"""
         all_lines = set()
+        if tree is None:
+            return all_lines
         try:
-            with open(filepath, encoding="utf-8") as f:
-                content = f.read()
-
-            tree = ast.parse(content, filename=filepath)
-
             for node in tree.body:
                 if isinstance(node, ast.Assign):
                     for target in node.targets:
@@ -196,6 +211,19 @@ class NoiseFilter:
             pass
         return blank_lines
 
+    @staticmethod
+    def _load(filepath: str) -> tuple[ast.AST | None, list[str]]:
+        """读取并解析源文件，返回 (AST, 源码行)；解析失败时 AST 为 None。"""
+        try:
+            with open(filepath, encoding="utf-8") as f:
+                source = f.read()
+        except Exception:
+            return None, []
+        try:
+            return ast.parse(source, filename=filepath), source.splitlines()
+        except Exception:
+            return None, source.splitlines()
+
     def filter_noise_lines(self, filepath: str, lines: set[int]) -> set[int]:
         """
         从覆盖率数据中过滤无效噪音行：
@@ -217,14 +245,15 @@ class NoiseFilter:
 
         # 使用缓存避免同一文件重复解析
         if filepath not in self._noise_lines_cache:
-            import_lines = FunctionParser._get_import_lines(filepath)
-            def_lines = self._get_function_def_lines(filepath)
-            class_lines = self._get_class_def_lines(filepath)
-            docstring_lines = self._get_docstring_lines(filepath)
-            all_lines = self._get_all_lines(filepath)
-            blank_lines = self._get_blank_lines(filepath)
+            # 一次读盘 + 一次 ast.parse，五类噪音共用同一棵 AST
+            tree, source_lines = self._load(filepath)
             self._noise_lines_cache[filepath] = (
-                import_lines | def_lines | class_lines | docstring_lines | all_lines | blank_lines
+                FunctionParser._import_lines_from_tree(tree)
+                | self._function_def_lines_from(tree, source_lines)
+                | self._class_def_lines_from(tree)
+                | self._docstring_lines_from(tree)
+                | self._all_lines_from(tree)
+                | self._get_blank_lines(filepath)
             )
 
         return lines - self._noise_lines_cache[filepath]

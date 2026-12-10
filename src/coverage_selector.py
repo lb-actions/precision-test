@@ -103,6 +103,9 @@ class CoverageSelector:
         self.source_dir = Path(source_dir) if source_dir else None
         self.test_case_map = {}  # test_case_name -> {files, functions}
         self._noise_filter = NoiseFilter()
+        #: 覆盖率相对路径 -> 磁盘源文件路径（None 表示不存在）
+        #: 构建 map 时同一文件被数百个用例反复引用，缓存后避免重复 stat 系统调用。
+        self._source_path_cache: dict[str, Path | None] = {}
 
     def scan_test_cases(self) -> list[str]:
         """
@@ -205,6 +208,9 @@ class CoverageSelector:
         """
         根据相对文件名解析源文件路径（委托仓库适配器）。
 
+        结果按相对路径缓存：构建 map 时同一文件被数百个用例反复引用，
+        每次都走磁盘 stat 会成为主要开销（实测占全量耗时约 20%）。
+
         Args:
             filename: 相对文件路径（如 'vllm_ascend/core/worker.py' 或 'srt/models/qwen3_vl.py'）
 
@@ -213,7 +219,11 @@ class CoverageSelector:
         """
         if not self.source_dir:
             return None
-        return self.adapter.resolve_source_file(self.source_dir, filename)
+        if filename in self._source_path_cache:
+            return self._source_path_cache[filename]
+        resolved = self.adapter.resolve_source_file(self.source_dir, filename)
+        self._source_path_cache[filename] = resolved
+        return resolved
 
     def build_test_case_map(self) -> dict:
         """构建 测试用例 -> 覆盖文件/行号/限定函数名 映射。"""

@@ -22,16 +22,31 @@ from pathlib import Path
 class FunctionParser:
     """Python 函数解析器 - 获取函数与分支的行号范围"""
 
+    #: filepath -> {限定函数名: [(start, end), ...]}
+    #: 构建 test_case_map 时同一源文件被数百个用例反复覆盖，
+    #: 函数区间只与源文件内容有关，缓存后避免重复读盘与 ast.parse。
+    _ranges_cache: dict[str, dict[str, list[tuple[int, int]]]] = {}
+
+    @staticmethod
+    def clear_cache() -> None:
+        """清空函数区间缓存（源文件变更后调用）。"""
+        FunctionParser._ranges_cache.clear()
+
     @staticmethod
     def get_function_ranges(filepath: str) -> dict[str, list[tuple[int, int]]]:
         """解析文件，返回 限定函数名 -> [(start_line, end_line), ...]。"""
+        cached = FunctionParser._ranges_cache.get(filepath)
+        if cached is not None:
+            return cached
         try:
             with open(filepath, encoding="utf-8") as f:
                 source = f.read()
         except Exception as e:
             print(f"  Warning: Failed to parse function definition {filepath}: {e}")
             return {}
-        return FunctionParser.get_function_ranges_from_source(source, filepath)
+        ranges = FunctionParser.get_function_ranges_from_source(source, filepath)
+        FunctionParser._ranges_cache[filepath] = ranges
+        return ranges
 
     @staticmethod
     def get_function_ranges_from_source(source: str, filename: str = "<unknown>") -> dict[str, list[tuple[int, int]]]:
@@ -60,13 +75,11 @@ class FunctionParser:
     @staticmethod
     def get_covered_functions(filepath: str, covered_lines: set[int]) -> dict[str, set[int]]:
         """按构建期源码将覆盖行归入限定函数名。"""
-        try:
-            with open(filepath, encoding="utf-8") as f:
-                source = f.read()
-        except Exception as e:
-            print(f"  Warning: Failed to parse function definition {filepath}: {e}")
+        if not covered_lines:
             return {}
-        return FunctionParser.get_covered_functions_from_source(source, covered_lines, filepath)
+        return FunctionParser._assign_lines_to_functions(
+            FunctionParser.get_function_ranges(filepath), covered_lines
+        )
 
     @staticmethod
     def get_covered_functions_from_source(
@@ -75,11 +88,19 @@ class FunctionParser:
         filename: str = "<unknown>",
     ) -> dict[str, set[int]]:
         """返回 限定函数名 -> 该函数区间内的覆盖行；模块级和类级行不归入函数。"""
-        covered_functions = {}
         if not covered_lines:
-            return covered_functions
+            return {}
+        return FunctionParser._assign_lines_to_functions(
+            FunctionParser.get_function_ranges_from_source(source, filename), covered_lines
+        )
 
-        function_ranges = FunctionParser.get_function_ranges_from_source(source, filename)
+    @staticmethod
+    def _assign_lines_to_functions(
+        function_ranges: dict[str, list[tuple[int, int]]],
+        covered_lines: set[int],
+    ) -> dict[str, set[int]]:
+        """把覆盖行归入函数区间，返回 限定函数名 -> 区间内的覆盖行。"""
+        covered_functions: dict[str, set[int]] = {}
         sorted_lines = sorted(set(covered_lines))
         for func_name, ranges in function_ranges.items():
             function_lines = set()
@@ -102,6 +123,18 @@ class FunctionParser:
         try:
             with open(filepath, encoding="utf-8") as f:
                 tree = ast.parse(f.read(), filename=filepath)
+            return FunctionParser._import_lines_from_tree(tree)
+        except Exception:
+            pass
+        return import_lines
+
+    @staticmethod
+    def _import_lines_from_tree(tree: ast.AST | None) -> set[int]:
+        """从已解析的 AST 提取 import 语句行号（含多行 import 的续行）。"""
+        import_lines: set[int] = set()
+        if tree is None:
+            return import_lines
+        try:
             for node in ast.walk(tree):
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
                     import_lines.add(node.lineno)
