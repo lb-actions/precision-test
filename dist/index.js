@@ -673,13 +673,10 @@ async function run() {
             console.log(`  - obs-bucket-name: ${obsBucketRaw}`);
             console.log(`  - oidc-config: ${Object.keys(oidcConfig).length ? Object.keys(oidcConfig).join(", ") : "(default account)"}`);
         }
-        // Mask sensitive inputs.
-        if (sourceDir)
-            core.setSecret(sourceDir);
-        if (coverageDir)
-            core.setSecret(coverageDir);
-        if (mapFile)
-            core.setSecret(mapFile);
+        // No setSecret here: source-dir / coverage-dir / map-file are plain
+        // workspace paths, not credentials. Registering them (especially the
+        // default bare word "coverage") as secrets would mask every occurrence
+        // of the substring in all later steps' logs of the same job.
         core.endGroup();
         // github-pr and gitcode-pr are mutually exclusive.
         if (githubPr && gitcodePr) {
