@@ -584,8 +584,25 @@ async function runPrecisionTest(params) {
             PYTHONPATH: distDir,
         };
         // Execute Python script (parameterized exec, not shell; validated inputs).
+        // silent + explicit listeners: @actions/exec would otherwise echo the
+        // full resolved command line (including every default-filled flag) into
+        // the log; the caller-input echo above is the intended log instead.
         console.log("Running precision test selector...");
-        await execWithTimeout(pythonCommand, args, { env, cwd: process.cwd() }, PYTHON_EXEC_TIMEOUT_SECONDS * 1000);
+        if (params.providedInputs && params.providedInputs.length > 0) {
+            console.log(`Selector caller inputs: ${params.providedInputs.join(" ")}`);
+        }
+        else {
+            console.log("Selector caller inputs: (none, using defaults)");
+        }
+        await execWithTimeout(pythonCommand, args, {
+            env,
+            cwd: process.cwd(),
+            silent: true,
+            listeners: {
+                stdout: (data) => process.stdout.write(data),
+                stderr: (data) => process.stderr.write(data),
+            },
+        }, PYTHON_EXEC_TIMEOUT_SECONDS * 1000);
         // Read output file produced by the Python CLI.
         if (fs.existsSync(outputFile)) {
             const content = fs.readFileSync(outputFile, "utf-8");
@@ -622,14 +639,23 @@ async function run() {
         const repo = validateRepoName(repoInput || "vllm_ascend", "repo");
         const githubPr = core.getInput("github-pr", { required: false });
         const gitcodePr = core.getInput("gitcode-pr", { required: false });
-        const sourceDir = core.getInput("source-dir", { required: false }) || "covstub";
-        const mapFile = core.getInput("map-file", { required: false }) || "test_case_map.json";
-        const coverageDir = core.getInput("coverage-dir", { required: false }) || "coverage";
+        // Keep the raw values so the selector can echo only what the caller
+        // actually passed. action.yml declares no defaults, so an empty getInput
+        // means "not provided"; resolved defaults are applied in code here.
+        const sourceDirRaw = core.getInput("source-dir", { required: false });
+        const sourceDir = sourceDirRaw || "covstub";
+        const mapFileRaw = core.getInput("map-file", { required: false });
+        const mapFile = mapFileRaw || "test_case_map.json";
+        const coverageDirRaw = core.getInput("coverage-dir", { required: false });
+        const coverageDir = coverageDirRaw || "coverage";
         const buildMap = core.getInput("build-map", { required: false }) === "true";
-        const minAffected = parseInt(core.getInput("min-affected", { required: false }) || "1", 10);
+        const minAffectedRaw = core.getInput("min-affected", { required: false });
+        const minAffected = parseInt(minAffectedRaw || "1", 10);
         const dedup = core.getInput("dedup", { required: false }) === "true";
-        const enableLineMatch = core.getInput("enable-line-match", { required: false }) !== "false";
-        const enableFunctionMatch = core.getInput("enable-function-match", { required: false }) !== "false";
+        const enableLineMatchRaw = core.getInput("enable-line-match", { required: false });
+        const enableLineMatch = enableLineMatchRaw !== "false";
+        const enableFunctionMatchRaw = core.getInput("enable-function-match", { required: false });
+        const enableFunctionMatch = enableFunctionMatchRaw !== "false";
         const skipImports = core.getInput("skip-imports", { required: false }) === "true";
         const operatorRepoRootRaw = core.getInput("operator-repo-root", { required: false });
         // Coverage upload / append table inputs.
@@ -677,6 +703,49 @@ async function run() {
         // workspace paths, not credentials. Registering them (especially the
         // default bare word "coverage") as secrets would mask every occurrence
         // of the substring in all later steps' logs of the same job.
+        // Echo only the caller-provided inputs. The @actions/exec full-command
+        // echo is suppressed (silent + explicit output listeners); this line is
+        // the single source of truth for what the UI actually passed.
+        const providedSelectorInputs = [];
+        if (repoInput) {
+            providedSelectorInputs.push("--repo", repoInput);
+        }
+        if (githubPr) {
+            providedSelectorInputs.push("--github-pr", githubPr);
+        }
+        if (gitcodePr) {
+            providedSelectorInputs.push("--gitcode-pr", gitcodePr);
+        }
+        if (sourceDirRaw) {
+            providedSelectorInputs.push("--source-dir", sourceDirRaw);
+        }
+        if (mapFileRaw) {
+            providedSelectorInputs.push("--map-file", mapFileRaw);
+        }
+        if (coverageDirRaw) {
+            providedSelectorInputs.push("--coverage-dir", coverageDirRaw);
+        }
+        if (buildMap) {
+            providedSelectorInputs.push("--build-map");
+        }
+        if (minAffectedRaw) {
+            providedSelectorInputs.push("--min-affected", minAffectedRaw);
+        }
+        if (dedup) {
+            providedSelectorInputs.push("--dedup");
+        }
+        if (enableLineMatchRaw) {
+            providedSelectorInputs.push(enableLineMatch ? "--enable-line-match" : "--disable-line-match");
+        }
+        if (enableFunctionMatchRaw) {
+            providedSelectorInputs.push(enableFunctionMatch ? "--enable-function-match" : "--disable-function-match");
+        }
+        if (skipImports) {
+            providedSelectorInputs.push("--skip-imports");
+        }
+        if (operatorRepoRootRaw) {
+            providedSelectorInputs.push("--operator-repo-root", operatorRepoRootRaw);
+        }
         core.endGroup();
         // github-pr and gitcode-pr are mutually exclusive.
         if (githubPr && gitcodePr) {
@@ -840,6 +909,7 @@ async function run() {
                 enableLineMatch,
                 enableFunctionMatch,
                 skipImports,
+                providedInputs: providedSelectorInputs,
             });
             // A3. Upload the freshly built map (fixed key, single copy).
             if (!fs.existsSync(validatedMapFile)) {
@@ -898,6 +968,7 @@ async function run() {
                 skipImports,
                 newTestsOutput: newTestsFile || undefined,
                 operatorRepoRoot: validatedOperatorRepoRoot,
+                providedInputs: providedSelectorInputs,
             });
             selectedTests = fs.existsSync(result.testListFile)
                 ? fs
