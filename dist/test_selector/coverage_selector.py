@@ -15,6 +15,7 @@ import json
 import os
 import sqlite3
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 
 from .function_parser import FunctionParser
@@ -23,7 +24,7 @@ from .repos.base import RepoAdapter
 
 
 def _long_path(p) -> str:
-    """Windows MAX_PATH(260) workaround: sqlite3 打不开超长绝对路径，加 \\?\ 前缀绕过。"""
+    r"""Windows MAX_PATH(260) workaround: sqlite3 打不开超长绝对路径，加 \\?\ 前缀绕过。"""
     s = str(p)
     if os.name == "nt" and len(s) > 259 and not s.startswith("\\\\?\\"):
         return "\\\\?\\" + s
@@ -86,21 +87,33 @@ def normalize_functions(raw) -> dict[str, set[str]]:
     return normalized
 
 
+#: Map 顶层元信息键：保存时写入、加载时剥离，避免被当作测试用例条目参与匹配
+META_KEY = "__meta__"
+
+
 class CoverageSelector:
     """基于覆盖率的测试选择器（负责构建 test_case_map）。"""
 
-    def __init__(self, coverage_data_dir: str = None, source_dir: str = None, adapter: RepoAdapter = None):
+    def __init__(
+        self,
+        coverage_data_dir: str = None,
+        source_dir: str = None,
+        adapter: RepoAdapter = None,
+        runtime_only: bool = False,
+    ):
         """
         Args:
             coverage_data_dir: 覆盖率数据目录（仅构建 map 时需要）
             source_dir: 与覆盖率采集版本一致的源代码目录（构建函数覆盖快照 / 噪音过滤时需要）
             adapter: 仓库适配器（必须提供）
+            runtime_only: 只保留运行期覆盖数据，排除导入期（空 context）
         """
         if adapter is None:
             raise ValueError("CoverageSelector requires a repo adapter")
         self.adapter = adapter
         self.coverage_data_dir = Path(coverage_data_dir) if coverage_data_dir else None
         self.source_dir = Path(source_dir) if source_dir else None
+        self.runtime_only = runtime_only
         self.test_case_map = {}  # test_case_name -> {files, functions}
         self._noise_filter = NoiseFilter()
         #: 覆盖率相对路径 -> 磁盘源文件路径（None 表示不存在）
@@ -143,7 +156,13 @@ class CoverageSelector:
         return self.adapter.normalize_test_name(test_name)
 
     def get_covered_lines_from_file(self, cov_file: str) -> dict[str, set[int]]:
-        """单连接批量读取覆盖率文件，返回仓库相对路径到覆盖行的映射。"""
+        """单连接批量读取覆盖率文件，返回仓库相对路径到覆盖行的映射。
+
+        runtime_only 开启时排除导入期（空 context）数据：coverage.py 的
+        dynamic_context=test_function 按测试函数划分 context，测试函数执行期间
+        的代码归到具名 context，而模块导入期（装饰器、模块级常量、类体）没有
+        归属，记在空 context 下。只取具名 context 即只剩运行期覆盖。
+        """
         files = defaultdict(set)
         covered_lines = {}
         try:
@@ -158,14 +177,21 @@ class CoverageSelector:
             file_ids = sorted({file_id for ids in files.values() for file_id in ids})
             lines_by_file_id = {file_id: set() for file_id in file_ids}
 
+            # 导入期 context 的 id（空 context）；旧 schema 无 context 表时为 None
+            import_context_ids = self._import_context_ids(cursor) if self.runtime_only else ()
+
             # SQLite 旧版本的查询变量上限为 999，分批保留余量。
             batch_size = 500
+            context_clause = ""
+            if import_context_ids:
+                marks = ",".join("?" for _ in import_context_ids)
+                context_clause = f" AND context_id NOT IN ({marks})"
             for start in range(0, len(file_ids), batch_size):
                 batch = file_ids[start:start + batch_size]
                 placeholders = ",".join("?" for _ in batch)
                 cursor.execute(
-                    f"SELECT file_id, fromno, tono FROM arc WHERE file_id IN ({placeholders})",
-                    batch,
+                    f"SELECT file_id, fromno, tono FROM arc WHERE file_id IN ({placeholders}){context_clause}",
+                    (*batch, *import_context_ids),
                 )
                 for file_id, fromno, tono in cursor:
                     if fromno > 0:
@@ -182,8 +208,8 @@ class CoverageSelector:
                     batch = empty_file_ids[start:start + batch_size]
                     placeholders = ",".join("?" for _ in batch)
                     cursor.execute(
-                        f"SELECT file_id, numbits FROM line_bits WHERE file_id IN ({placeholders})",
-                        batch,
+                        f"SELECT file_id, numbits FROM line_bits WHERE file_id IN ({placeholders}){context_clause}",
+                        (*batch, *import_context_ids),
                     )
                     for file_id, numbits in cursor:
                         for byte_i, byte in enumerate(numbits):
@@ -203,6 +229,29 @@ class CoverageSelector:
         except Exception as e:
             print(f"  Warning: Error reading {cov_file}: {e}")
         return covered_lines
+
+    @staticmethod
+    def _import_context_ids(cursor: sqlite3.Cursor) -> tuple[int, ...]:
+        """导入期 context 的 id 集合（context 值为空的那些）。
+
+        dynamic_context=test_function 下，测试函数执行期间的代码归到具名 context，
+        模块导入期代码无归属，记在空 context。旧 schema 无 context 表或未开启
+        dynamic_context（只有一个空 context）时返回空元组，调用方不做过滤。
+        """
+        try:
+            cursor.execute("SELECT id FROM context WHERE context = ''")
+        except sqlite3.OperationalError:
+            return ()  # 旧 schema 无 context 表
+        ids = tuple(row[0] for row in cursor.fetchall())
+        # 只有一个空 context 说明未开启 dynamic_context，全部数据都是「导入期」，
+        # 此时过滤会让覆盖数据归零，退回不过滤。
+        try:
+            cursor.execute("SELECT COUNT(*) FROM context")
+            if cursor.fetchone()[0] <= 1:
+                return ()
+        except sqlite3.OperationalError:
+            return ()
+        return ids
 
     def _resolve_source_file(self, filename: str) -> Path | None:
         """
@@ -319,15 +368,44 @@ class CoverageSelector:
                 "line_count": data.get("line_count", sum(len(lines) for lines in files.values())),
             }
 
+        # 记录构建时间戳，便于执行时确认「这份 Map 是何时采集的覆盖率」
+        built_at = datetime.now().astimezone()
+        serializable_map[META_KEY] = {
+            "built_at": built_at.isoformat(timespec="seconds"),
+            "built_at_unix": int(built_at.timestamp()),
+            "test_case_count": len(self.test_case_map),
+            "coverage_data_dir": str(self.coverage_data_dir) if self.coverage_data_dir else None,
+            "source_dir": str(self.source_dir) if self.source_dir else None,
+            "runtime_only": bool(self.runtime_only),
+        }
+
         with open(output_path, "w", encoding="utf-8", newline="\n") as f:
             # 紧凑序列化：体积由行号/函数名数组决定，缩进无意义且会放大 2~3 倍
             json.dump(serializable_map, f, ensure_ascii=False, separators=(",", ":"))
         print(f"\nTest case mapping saved to: {output_path}")
+        print(f"  built_at: {serializable_map[META_KEY]['built_at']}")
 
     def load_map(self, input_path: str = "test_case_map.json"):
         """从文件加载测试用例映射"""
         with open(input_path, encoding="utf-8") as f:
             serializable_map = json.load(f)
+
+        # 剥离并打印构建元信息：顶层 META_KEY 不是用例，不能进入 test_case_map
+        meta = serializable_map.pop(META_KEY, None) if isinstance(serializable_map, dict) else None
+        if isinstance(meta, dict):
+            built_at = meta.get("built_at", "unknown")
+            built_at_unix = meta.get("built_at_unix")
+            age = ""
+            if isinstance(built_at_unix, (int, float)):
+                delta = datetime.now().astimezone() - datetime.fromtimestamp(built_at_unix).astimezone()
+                hours = delta.total_seconds() / 3600
+                age = f" ({hours:.1f} 小时前)" if hours >= 1 else f" ({delta.total_seconds() / 60:.0f} 分钟前)"
+            print(f"  Map built_at: {built_at}{age}")
+            for key in ("test_case_count", "coverage_data_dir", "source_dir", "runtime_only"):
+                if meta.get(key) is not None:
+                    print(f"  Map {key}: {meta[key]}")
+        else:
+            print("  Map built_at: unknown (旧版 Map，无时间戳)")
 
         self.test_case_map = {}
         legacy_without_functions = 0

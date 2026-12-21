@@ -1,4 +1,5 @@
-"""统一 CLI 入口。
+"""启明 · 精准测试统一 CLI 入口。
+
 
 功能：
 - 路径解析/输出位置：相对路径基于仓库根目录，绝对路径保持原样
@@ -68,7 +69,9 @@ def build_parser(adapter, default_repo: str) -> argparse.ArgumentParser:
     """构建命令行解析器，参数默认值由仓库适配器提供（cli_defaults）。"""
     defaults = adapter.cli_defaults()
     parser = argparse.ArgumentParser(
-        description="Coverage-based precision test selector (line, function, file granularity)"
+        prog="test_selector",
+        description="启明 · 覆盖率驱动的精准测试选择器"
+                    "（行级 / 函数级 / 文件级 / 算子粒度）",
     )
     parser.add_argument(
         "--repo", "-r",
@@ -88,6 +91,15 @@ def build_parser(adapter, default_repo: str) -> argparse.ArgumentParser:
         "--coverage-dir", "-c", default=defaults["coverage_dir"], help=f"Coverage data directory (default: {defaults['coverage_dir']})"
     )
     parser.add_argument("--build-map", "-b", action="store_true", help="Rebuild test case mapping")
+    parser.add_argument(
+        "--runtime-only",
+        action="store_true",
+        default=False,
+        help=(
+            "构建 map 时排除导入期覆盖数据（空 context），只保留测试函数运行期覆盖。"
+            "仅对 dynamic_context=test_function 采集的数据生效，默认关闭"
+        ),
+    )
     parser.add_argument(
         "--min-affected", "-a", type=int, default=defaults["min_affected"],
         help=f"Minimum affected lines threshold (default: {defaults['min_affected']})",
@@ -169,7 +181,12 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
     map_file = _resolve_abs(BASE_DIR, args.map_file)
 
     # 1. Build or load test case mapping
-    selector = CoverageSelector(str(coverage_dir) if coverage_dir else None, str(source_dir), adapter)
+    selector = CoverageSelector(
+        str(coverage_dir) if coverage_dir else None,
+        str(source_dir),
+        adapter,
+        runtime_only=args.runtime_only,
+    )
 
     if args.build_map or not map_file.exists():
         # Coverage data dir is required only when building the map
