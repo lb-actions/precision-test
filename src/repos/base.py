@@ -98,6 +98,29 @@ class RepoAdapter(ABC):
         return name
 
     # ------------------------------------------------------------------
+    # workflow yml 引用映射（可选能力）
+    # ------------------------------------------------------------------
+    def supports_workflow_test_mapping(self) -> bool:
+        """是否支持「PR 改动 tests/ -> 反查引用它的 workflow yml」的静态映射。
+
+        默认 False。推荐粒度是 workflow yml 的仓库（如 verl）覆写返回 True：
+        覆盖率链路看不到 tests/ 路径（covered_path_to_rel 只匹配产品包），
+        需由 cli 调用 workflow_mapper 静态解析 yml 的 run: 段补足这一选择面。
+        """
+        return False
+
+    def workflow_dir(self) -> str:
+        """workflow yml 相对仓库根的目录（仅 supports_workflow_test_mapping 时生效）。"""
+        return ".github/workflows"
+
+    def workflow_test_roots(self) -> tuple[str, ...]:
+        """视为「测试代码」的路径前缀（仅 supports_workflow_test_mapping 时生效）。
+
+        PR 改动命中这些前缀的文件时触发 workflow 引用反查。
+        """
+        return ()
+
+    # ------------------------------------------------------------------
     # 路径规范化 / 解析
     # ------------------------------------------------------------------
     def strip_product_prefix(self, path: str) -> str:

@@ -78,3 +78,22 @@ class VerlAdapter(RepoAdapter):
     def normalize_recommended_name(self, name: str) -> str:
         """.github/workflows/e2e_ascend.yml -> e2e_ascend.yml（与 map 的 key 对齐）。"""
         return name.removeprefix(self.WORKFLOW_DIR)
+
+    # ------------------------------------------------------------------
+    # workflow yml 引用映射
+    # ------------------------------------------------------------------
+    def supports_workflow_test_mapping(self) -> bool:
+        """开启「PR 改动 tests/ -> 反查引用它的 workflow yml」。
+
+        is_test_file 只认 workflow yml 自身，tests/ 下的变更既进不了覆盖率匹配
+        （covered_path_to_rel 只匹配 verl/verl/verl/），也不被路径 A 收录。
+        但 CI 里 yml 常按目录引用 tests（如 `pytest tests/experimental/agent_loop`），
+        这层引用关系用 workflow_mapper 静态解析 run: 段补足。
+        """
+        return True
+
+    def workflow_dir(self) -> str:
+        return self.WORKFLOW_DIR
+
+    def workflow_test_roots(self) -> tuple[str, ...]:
+        return ("tests/",)

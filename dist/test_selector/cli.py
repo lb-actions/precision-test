@@ -25,6 +25,7 @@ from . import github, gitcode, pr_detector
 from .operators import operator_mapper
 from .operators import vllm_cpp_operator_map
 from .operators import vllm_operator_map
+from .operators import workflow_mapper
 from .change_detector import CodeChangeDetector
 from .coverage_selector import CoverageSelector
 from .repos import AVAILABLE_REPOS, get_adapter
@@ -135,9 +136,15 @@ def build_parser(adapter, default_repo: str) -> argparse.ArgumentParser:
         help="Write the new test files extracted from the PR diff to this file (one per line, for the append-table workflow)",
     )
     parser.add_argument(
-        "--operator-repo-root",
+        "--repo-root",
         default=None,
-        help="sgl-kernel-npu repository root for real-time csrc mapping (contains csrc/, python/sgl_kernel_npu/, tests/python/)",
+        help=(
+            "Repository root of the repo under test (the directory containing csrc/, "
+            ".github/, tests/, verl/, ...). Required in PR mode for: "
+            "csrc/triton operator mapping (vllm_ascend, sglang-kernel), and "
+            "tests -> workflow yml lookup (verl, only when the PR changes tests/). "
+            "NOT the same as --source-dir, which points to covstub (product code only)."
+        ),
     )
     parser.add_argument(
         "--output", "-o",
@@ -241,6 +248,45 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
             for p in pr_detector.get_deleted_test_files_from_pr(diff_content, adapter)
         ]
 
+    # ===== Action 1a: tests/ 变更 -> 反查引用它的 workflow yml =====
+    #   推荐粒度是 workflow yml 的仓库（verl）：tests/ 下的变更既进不了覆盖率匹配
+    #   （covered_path_to_rel 只匹配产品包），也不被 Action 1 的 is_test_file 收录，
+    #   但 CI 里 yml 常按目录引用 tests（如 `pytest tests/experimental/agent_loop`）。
+    #   这里静态解析 yml 的 run: 段补足这一选择面，含 --ignore/--ignore-glob 排除语义。
+    #
+    #   注意：--source-dir 指向 covstub（仅含产品包源码，供覆盖率函数解析用），
+    #   不含 .github/workflows 与 tests/，因此仓库根必须由 --repo-root 显式提供。
+    workflow_selected: list[str] = []
+    if diff_file and adapter.supports_workflow_test_mapping():
+        test_roots = adapter.workflow_test_roots()
+        changed_test_paths = {
+            path
+            for path in workflow_mapper.extract_changed_paths(diff_content)
+            if path.startswith(test_roots)
+        }
+        if changed_test_paths:
+            if not args.repo_root:
+                print(
+                    "Error: --repo-root is required for tests -> workflow yml mapping "
+                    f"({len(changed_test_paths)} changed file(s) under {test_roots}). "
+                    "--source-dir points to covstub (product code only, no .github/workflows)."
+                )
+                exit(1)
+            wf_repo_root = _resolve_abs(BASE_DIR, args.repo_root)
+            print(
+                f"\n=== Building Workflow Test Mapping "
+                f"({len(changed_test_paths)} changed test file(s)) ==="
+            )
+            wf_map = workflow_mapper.build_workflow_map(wf_repo_root, adapter.workflow_dir())
+            for yml_name, matched in workflow_mapper.select_workflows_for_paths(
+                wf_map, changed_test_paths
+            ).items():
+                workflow_selected.append(yml_name)
+                for path, step_name in matched:
+                    print(f"  {yml_name} <- {path}  (step: {step_name})")
+            if not workflow_selected:
+                print("  (0 workflow yml matched: no yml references the changed test files)")
+
     # ===== Action 1b: 非 Markdown csrc 变更 -> 实时构建内存映射 =====
     #   sglang-kernel: operator_mapper（分散式注册 + include 依赖图）
     #   vllm-ascend:   vllm_cpp_operator_map（集中式 ops.impl + 文件名约定）
@@ -254,10 +300,10 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
             if not path.lower().endswith(".md")
         })
     if csrc_files and adapter.repo_name == "sgl_kernel_npu":
-        if not args.operator_repo_root:
-            print("Error: --operator-repo-root is required for real-time csrc operator mapping")
+        if not args.repo_root:
+            print("Error: --repo-root is required for real-time csrc operator mapping")
             exit(1)
-        repo_root = _resolve_abs(BASE_DIR, args.operator_repo_root)
+        repo_root = _resolve_abs(BASE_DIR, args.repo_root)
         print(f"\n=== Building Real-Time CSRC Operator Mapping ({len(csrc_files)} changed files) ===")
         op_map = operator_mapper.build_operator_map(repo_root)
         selection = operator_mapper.select_tests_for_files(op_map, csrc_files)
@@ -270,10 +316,10 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
         csrc_selected = sorted(set(csrc_selected))
         print(f"  -> {len(csrc_selected)} tests from csrc operator mapping")
     elif csrc_files and adapter.supports_cpp_operator_mapping():
-        if not args.operator_repo_root:
-            print("Error: --operator-repo-root is required for real-time csrc operator mapping")
+        if not args.repo_root:
+            print("Error: --repo-root is required for real-time csrc operator mapping")
             exit(1)
-        repo_root = _resolve_abs(BASE_DIR, args.operator_repo_root)
+        repo_root = _resolve_abs(BASE_DIR, args.repo_root)
         test_roots = adapter.cpp_operator_test_roots()
         print(f"\n=== Building Real-Time CSRC Operator Mapping ({len(csrc_files)} changed files) ===")
         cpp_map = vllm_cpp_operator_map.build_cpp_operator_map(repo_root, test_roots)
@@ -300,10 +346,10 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
     #   两路结果在 Merge 阶段合并去重。
     #   独立于 csrc 是否变更：纯 Python 变更的 PR 也要走 triton 映射。
     if diff_file and adapter.supports_triton_operator_mapping():
-        if not args.operator_repo_root:
-            print("Error: --operator-repo-root is required for triton operator mapping")
+        if not args.repo_root:
+            print("Error: --repo-root is required for triton operator mapping")
             exit(1)
-        repo_root = _resolve_abs(BASE_DIR, args.operator_repo_root)
+        repo_root = _resolve_abs(BASE_DIR, args.repo_root)
         triton_roots = adapter.triton_operator_roots()
         triton_diff = _filter_diff_for_paths(diff_content, triton_roots)
         if triton_diff:
@@ -439,6 +485,17 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
                 existing.add(test_name)
                 added += 1
         print(f"\n=== CSRC Operator Mapping Tests Added: {added} ===")
+
+    # Merge workflow yml mapping results（PR 改动 tests/ 反查到的引用 yml）
+    if workflow_selected:
+        existing = {s[0] for s in base_selected}
+        added = 0
+        for yml_name in workflow_selected:
+            if yml_name not in existing:
+                base_selected.append((yml_name, {}, 0))
+                existing.add(yml_name)
+                added += 1
+        print(f"\n=== Workflow Test Mapping YML Added: {added} ===")
 
     # Add new test files
     existing_test_names = {s[0] for s in base_selected}
