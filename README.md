@@ -86,7 +86,8 @@ jobs:
 | `repo` | Repository adapter: `vllm_ascend` / `sglang` / `sglang-kernel` / `pytorch` / `msmodeling` / `msmodelslim` / `transformer_engine` | No | `vllm_ascend` |
 | `github-pr` | GitHub PR (vllm_ascend / sglang / sglang-kernel / pytorch / msmodeling / msmodelslim / transformer_engine), format: `owner/repo#pr_number` or just `pr_number`; pytorch uses upstream `pytorch/pytorch#N` | No | - |
 | `gitcode-pr` | GitCode PR (public fallback module, currently unused by default adapters), format: `owner/repo#pr_number`; mutually exclusive with `github-pr` | No | - |
-| `operator-repo-root` | sgl-kernel-npu repository root for real-time csrc operator mapping (contains `csrc/`, `python/sgl_kernel_npu/`, `tests/python/`). Required only when `repo` is `sglang-kernel` and the PR contains non-Markdown `csrc/` changes; optional for `verl`, where it enables the workflow-yml lookup (see note below) | No | - |
+| `repo-root` | Repository root of the repo under test, passed to the selector as `--repo-root`. `sglang-kernel`: sgl-kernel-npu checkout (contains `csrc/`, `python/sgl_kernel_npu/`, `tests/python/`) for real-time csrc operator mapping; `verl`: verl checkout enabling the workflow-yml lookup (see note below); `vllm_ascend`: vllm-ascend checkout for csrc + triton operator mapping | No | - |
+| `operator-repo-root` | DEPRECATED legacy alias of `repo-root`; still accepted with a deprecation warning for backward compatibility with existing workflows | No | - |
 | `source-dir` | Source code directory | No | `covstub` |
 | `map-file` | Test case map file | No | `test_case_map.json` |
 | `coverage-dir` | Coverage data directory (required only when building the map) | No | `coverage` |
@@ -116,7 +117,7 @@ mapping in real time and merges the matched tests into the recommendation:
 
 ```
 non-Markdown csrc/ files in the PR diff
-  → scan the checkout passed via operator-repo-root
+  → scan the checkout passed via repo-root
   → directory-to-operator attribution (TORCH_LIBRARY registrations)
   → Python call-graph closure (torch.ops.npu.*)
   → test import attribution (tests/python/**)
@@ -126,22 +127,23 @@ non-Markdown csrc/ files in the PR diff
 - The mapping is rebuilt in memory on every recommendation run — no
   `operator_map.json` is written or read, so it never goes stale.
 - The scan only triggers when non-Markdown `csrc/` files changed; pure `.md`
-  changes do not require `operator-repo-root`.
-- Non-Markdown `csrc/` changes without `operator-repo-root` fail the run
+  changes do not require `repo-root`.
+- Non-Markdown `csrc/` changes without `repo-root` fail the run
   (instead of silently under-selecting).
 - csrc files with no operator attribution (build scripts, `.clang-format`,
   unreferenced public headers) are marked INFRA and recommend no tests.
 
 > **Note (upstream flag rename):** since test_selector `2678142` the underlying
 > Python CLI flag was renamed from `--operator-repo-root` to `--repo-root`
-> (no legacy alias). The action input `operator-repo-root` is unchanged and
-> stays backward compatible — the plugin translates it to `--repo-root` when
-> invoking the selector. Direct `python -m test_selector` callers must use
-> `--repo-root`, which now also powers the verl workflow-yml lookup: when the
-> PR changes files under `tests/`, the selector statically resolves which
-> workflow ymls reference them (via `.github/workflows/` `run:` sections,
-> including second-order sh/py scripts) and recommends those ymls. PyYAML is
-> optional; without it the scan degrades to a conservative full-text mode.
+> (no legacy alias). This action renamed its input accordingly: the primary
+> input is now `repo-root`; the legacy `operator-repo-root` name is still
+> accepted with a deprecation warning, so existing workflows keep working.
+> Direct `python -m test_selector` callers must use `--repo-root`, which now
+> also powers the verl workflow-yml lookup: when the PR changes files under
+> `tests/`, the selector statically resolves which workflow ymls reference
+> them (via `.github/workflows/` `run:` sections, including second-order
+> sh/py scripts) and recommends those ymls. PyYAML is optional; without it
+> the scan degrades to a conservative full-text mode.
 
 ## Outputs
 

@@ -593,7 +593,7 @@ interface SelectorParams {
   enableFunctionMatch: boolean;
   skipImports: boolean;
   newTestsOutput?: string;
-  operatorRepoRoot?: string;
+  repoRoot?: string;
   providedInputs?: string[];
 }
 
@@ -656,11 +656,10 @@ async function runPrecisionTest(params: SelectorParams): Promise<SelectorResult>
     if (params.newTestsOutput) {
       args.push("--new-tests-output", params.newTestsOutput);
     }
-    if (params.operatorRepoRoot) {
+    if (params.repoRoot) {
       // test_selector upstream renamed the Python CLI flag
-      // --operator-repo-root -> --repo-root (2678142, no legacy alias);
-      // the action input name stays operator-repo-root for caller compat.
-      args.push("--repo-root", params.operatorRepoRoot);
+      // --operator-repo-root -> --repo-root (2678142, no legacy alias).
+      args.push("--repo-root", params.repoRoot);
     }
     // Make dist/ importable so `python -m test_selector` finds the package.
     const env = {
@@ -747,7 +746,16 @@ async function run(): Promise<void> {
     const enableFunctionMatchRaw = core.getInput("enable-function-match", { required: false });
     const enableFunctionMatch = enableFunctionMatchRaw !== "false";
     const skipImports = core.getInput("skip-imports", { required: false }) === "true";
-    const operatorRepoRootRaw = core.getInput("operator-repo-root", { required: false });
+    // repo-root is the primary input; the legacy operator-repo-root name is
+    // still accepted (with a deprecation warning) for existing workflows.
+    let repoRootRaw = core.getInput("repo-root", { required: false });
+    if (!repoRootRaw) {
+      const legacyRepoRoot = core.getInput("operator-repo-root", { required: false });
+      if (legacyRepoRoot) {
+        repoRootRaw = legacyRepoRoot;
+        core.warning("Input 'operator-repo-root' is deprecated; use 'repo-root' instead.");
+      }
+    }
 
     // Coverage upload / append table inputs.
     const coverageTarRaw = core.getInput("coverage-tar-path", { required: false });
@@ -781,7 +789,7 @@ async function run(): Promise<void> {
     console.log(`  - enable-line-match: ${enableLineMatch}`);
     console.log(`  - enable-function-match: ${enableFunctionMatch}`);
     console.log(`  - skip-imports: ${skipImports}`);
-    console.log(`  - operator-repo-root: ${operatorRepoRootRaw || "(not set)"}`);
+    console.log(`  - repo-root: ${repoRootRaw || "(not set)"}`);
     console.log(`  - coverage-tar-path: ${coverageTarRaw || "(not set, upload skipped)"}`);
     console.log(`  - download-coverage: ${downloadCoverage}`);
     console.log(`  - append-on-merge: ${appendOnMerge}`);
@@ -840,8 +848,8 @@ async function run(): Promise<void> {
     if (skipImports) {
       providedSelectorInputs.push("--skip-imports");
     }
-    if (operatorRepoRootRaw) {
-      providedSelectorInputs.push("--repo-root", operatorRepoRootRaw);
+    if (repoRootRaw) {
+      providedSelectorInputs.push("--repo-root", repoRootRaw);
     }
     core.endGroup();
 
@@ -877,13 +885,13 @@ async function run(): Promise<void> {
     console.log(`Validated source-dir: ${validatedSourceDir}`);
     console.log(`Validated coverage-dir: ${validatedCoverageDir}`);
     console.log(`Validated map-file: ${validatedMapFile}`);
-    let validatedOperatorRepoRoot: string | undefined;
-    if (operatorRepoRootRaw) {
-      validatedOperatorRepoRoot = validatePath(operatorRepoRootRaw, "operator-repo-root");
-      if (!fs.existsSync(validatedOperatorRepoRoot)) {
-        throw new Error(`operator-repo-root does not exist: ${validatedOperatorRepoRoot}`);
+    let validatedRepoRoot: string | undefined;
+    if (repoRootRaw) {
+      validatedRepoRoot = validatePath(repoRootRaw, "repo-root");
+      if (!fs.existsSync(validatedRepoRoot)) {
+        throw new Error(`repo-root does not exist: ${validatedRepoRoot}`);
       }
-      console.log(`Validated operator-repo-root: ${validatedOperatorRepoRoot}`);
+      console.log(`Validated repo-root: ${validatedRepoRoot}`);
     }
     core.endGroup();
 
@@ -1106,7 +1114,7 @@ async function run(): Promise<void> {
         enableFunctionMatch,
         skipImports,
         newTestsOutput: newTestsFile || undefined,
-        operatorRepoRoot: validatedOperatorRepoRoot,
+        repoRoot: validatedRepoRoot,
         providedInputs: providedSelectorInputs,
       });
       selectedTests = fs.existsSync(result.testListFile)

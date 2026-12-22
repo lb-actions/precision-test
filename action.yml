@@ -39,8 +39,11 @@ inputs:
   skip-imports:
     description: 'Skip import statement lines (only effective for function-level matching)'
     required: false
+  repo-root:
+    description: 'Repository root of the repo under test, passed to the selector as --repo-root. repo=sglang-kernel: sgl-kernel-npu checkout (csrc/, python/sgl_kernel_npu/, tests/python/); repo=vllm_ascend: vllm-ascend checkout (csrc/, vllm_ascend/, tests/e2e/pull_request/two_card/ops) for csrc + triton operator mapping; repo=verl: verl checkout enabling workflow-yml lookup when the PR changes tests/. Required when the PR contains csrc changes (sglang-kernel) or any product/triton code changes (vllm_ascend)'
+    required: false
   operator-repo-root:
-    description: 'Repository root for real-time operator mapping. repo=sglang-kernel: sgl-kernel-npu checkout (csrc/, python/sgl_kernel_npu/, tests/python/); repo=vllm_ascend: vllm-ascend checkout (csrc/, vllm_ascend/, tests/e2e/pull_request/two_card/ops) for csrc + triton operator mapping. Required when the PR contains csrc changes (sglang-kernel) or any product/triton code changes (vllm_ascend)'
+    description: '[DEPRECATED, use repo-root] Legacy alias for repo-root, still accepted for backward compatibility with existing workflows'
     required: false
   coverage-tar-path:
     description: 'Coverage tar package path; when provided: upload to OBS, rebuild test case map from it, upload the map and reset the append table'
