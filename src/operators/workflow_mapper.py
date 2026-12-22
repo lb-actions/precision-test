@@ -39,9 +39,19 @@ _EXCLUDE_OPTS = ("ignore-glob", "ignore-dir", "deselect", "ignore")
 
 _PATH_PREFIXES = ("tests", "examples", "scripts")
 
+#: `python -m <模块>` 的模块路径（如 scripts.ascend_pytest），
+#: 需转成文件路径 scripts/ascend_pytest.py 才能参与匹配。
+#: 只认 _PATH_PREFIXES 下的模块；`-m pytest` 这类工具名不含前缀，天然落空。
+_MODULE_RE = re.compile(
+    r"(?:^|\s)-m\s+(?P<module>(?:"
+    + "|".join(_PATH_PREFIXES)
+    + r")(?:\.[\w]+)+)"
+)
+
 #: 统一扫描器：一次遍历同时识别「排除选项 + 其值」与「仓库路径 token」，
 #: 避免把 --ignore=tests/xxx 的值再当成包含项。
 #: 值与路径都不跨越空白、引号、逗号、括号与续行反斜杠。
+#: 模块写法（scripts.foo）单独由 _MODULE_RE 处理，避免把裸目录前缀当包含项。
 _TOKEN_RE = re.compile(
     r"(?P<opt>--(?:"
     + "|".join(_EXCLUDE_OPTS)
@@ -49,7 +59,7 @@ _TOKEN_RE = re.compile(
     r"(?P<val>\"[^\"]*\"|'[^']*'|[^\s\"',)\]\\]+)"
     r"|(?P<path>(?:\./)?(?:"
     + "|".join(_PATH_PREFIXES)
-    + r")(?:/[^\s\"',)\]\\]*)?)"
+    + r")/[^\s\"',)\]\\]*)"
 )
 
 #: run 块内写入的 pytest 文件名筛选（echo 'python_files = *_on_cpu.py' >> pytest.ini）
@@ -137,6 +147,10 @@ def _parse_run_block(run_text: str, step_name: str) -> StepRef:
             step.excludes.add(_norm_token(match.group("val")))
         elif match.group("path"):
             step.includes.add(_norm_token(match.group("path")))
+
+    # `python -m scripts.ascend_pytest` -> scripts/ascend_pytest.py
+    for match in _MODULE_RE.finditer(cleaned):
+        step.includes.add(match.group("module").replace(".", "/") + ".py")
 
     return step
 
