@@ -286,7 +286,9 @@ def build_workflow_map(repo_root: str | Path, workflow_dir: str = ".github/workf
         parse = _fallback_parse
 
     result: dict[str, WorkflowRef] = {}
-    for yml_path in sorted(workflows_path.glob("*.y*ml")):
+    # verl 的 workflow ，只关心昇腾侧流水线：*ascend.yml + npu_unit_tests.yml
+    yml_paths = set(workflows_path.glob("*ascend.yml")) | {workflows_path / "npu_unit_tests.yml"}
+    for yml_path in sorted(p for p in yml_paths if p.is_file()):
         ref = parse(yml_path)
         if ref is not None and any(step.includes for step in ref.steps):
             for step in ref.steps:
