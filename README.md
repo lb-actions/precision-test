@@ -86,7 +86,7 @@ jobs:
 | `repo` | Repository adapter: `vllm_ascend` / `sglang` / `sglang-kernel` / `pytorch` / `msmodeling` / `msmodelslim` / `transformer_engine` | No | `vllm_ascend` |
 | `github-pr` | GitHub PR (vllm_ascend / sglang / sglang-kernel / pytorch / msmodeling / msmodelslim / transformer_engine), format: `owner/repo#pr_number` or just `pr_number`; pytorch uses upstream `pytorch/pytorch#N` | No | - |
 | `gitcode-pr` | GitCode PR (public fallback module, currently unused by default adapters), format: `owner/repo#pr_number`; mutually exclusive with `github-pr` | No | - |
-| `repo-root` | Repository root of the repo under test, passed to the selector as `--repo-root`. `sglang-kernel`: sgl-kernel-npu checkout (contains `csrc/`, `python/sgl_kernel_npu/`, `tests/python/`) for real-time csrc operator mapping; `verl`: verl checkout — REQUIRED when the PR changes files under `tests/` (the run fails otherwise) and it enables the workflow-yml lookup (see note below); `vllm_ascend`: vllm-ascend checkout for csrc + triton operator mapping | No | - |
+| `repo-root` | Repository root of the repo under test, passed to the selector as `--repo-root`. `sglang-kernel`: sgl-kernel-npu checkout (contains `csrc/`, `python/sgl_kernel_npu/`, `tests/python/`) for real-time csrc operator mapping; `verl`: verl checkout — REQUIRED when the PR changes files under `tests/`, `examples/`, or `scripts/` (the run fails otherwise) and it enables the workflow-yml lookup (see note below); `vllm_ascend`: vllm-ascend checkout for csrc + triton operator mapping | No | - |
 | `operator-repo-root` | DEPRECATED legacy alias of `repo-root`; still accepted with a deprecation warning for backward compatibility with existing workflows | No | - |
 | `source-dir` | Source code directory | No | `covstub` |
 | `map-file` | Test case map file | No | `test_case_map.json` |
@@ -140,10 +140,11 @@ non-Markdown csrc/ files in the PR diff
 > accepted with a deprecation warning, so existing workflows keep working.
 > Direct `python -m test_selector` callers must use `--repo-root`, which now
 > also powers the verl workflow-yml lookup: when the PR changes files under
-> `tests/`, the selector statically resolves which workflow ymls reference
-> them (via `.github/workflows/` `run:` sections, including second-order
-> sh/py scripts) and recommends those ymls. PyYAML is optional; without it
-> the scan degrades to a conservative full-text mode.
+> `tests/`, `examples/`, or `scripts/`, the selector statically resolves
+> which workflow ymls reference them (via `.github/workflows/` `run:`
+> sections, including second-order sh/py scripts) and recommends those ymls.
+> PyYAML is optional; without it the scan degrades to a conservative
+> full-text mode.
 
 ## Outputs
 

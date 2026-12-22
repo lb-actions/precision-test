@@ -37,7 +37,9 @@ from pathlib import Path, PurePosixPath
 #: 排除类 pytest 选项（长的排前面：--ignore-glob 必须先于 --ignore 被匹配）
 _EXCLUDE_OPTS = ("ignore-glob", "ignore-dir", "deselect", "ignore")
 
-#: 统一扫描器：一次遍历同时识别「排除选项 + 其值」与「tests 路径 token」，
+_PATH_PREFIXES = ("tests", "examples", "scripts")
+
+#: 统一扫描器：一次遍历同时识别「排除选项 + 其值」与「仓库路径 token」，
 #: 避免把 --ignore=tests/xxx 的值再当成包含项。
 #: 值与路径都不跨越空白、引号、逗号、括号与续行反斜杠。
 _TOKEN_RE = re.compile(
@@ -45,7 +47,9 @@ _TOKEN_RE = re.compile(
     + "|".join(_EXCLUDE_OPTS)
     + r"))(?P<sep>=|\s+)"
     r"(?P<val>\"[^\"]*\"|'[^']*'|[^\s\"',)\]\\]+)"
-    r"|(?P<path>(?:\./)?tests(?:/[^\s\"',)\]\\]*)?)"
+    r"|(?P<path>(?:\./)?(?:"
+    + "|".join(_PATH_PREFIXES)
+    + r")(?:/[^\s\"',)\]\\]*)?)"
 )
 
 #: run 块内写入的 pytest 文件名筛选（echo 'python_files = *_on_cpu.py' >> pytest.ini）

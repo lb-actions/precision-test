@@ -96,4 +96,10 @@ class VerlAdapter(RepoAdapter):
         return self.WORKFLOW_DIR
 
     def workflow_test_roots(self) -> tuple[str, ...]:
-        return ("tests/",)
+        """触发 workflow 反查的仓库路径前缀。
+
+        - ``tests/``：yml 直接 pytest 引用
+        - ``examples/``：yml 直接调用的数据预处理等入口
+        - ``scripts/``：被 tests 脚本间接调用的工具脚本
+        """
+        return ("tests/", "examples/", "scripts/")
