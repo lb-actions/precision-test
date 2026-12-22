@@ -377,6 +377,9 @@ class CoverageSelector:
             "coverage_data_dir": str(self.coverage_data_dir) if self.coverage_data_dir else None,
             "source_dir": str(self.source_dir) if self.source_dir else None,
             "runtime_only": bool(self.runtime_only),
+            "files": {},
+            "file_count": 0,
+            "line_count": 0,
         }
 
         with open(output_path, "w", encoding="utf-8", newline="\n") as f:
