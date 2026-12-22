@@ -576,7 +576,10 @@ async function runPrecisionTest(params) {
             args.push("--new-tests-output", params.newTestsOutput);
         }
         if (params.operatorRepoRoot) {
-            args.push("--operator-repo-root", params.operatorRepoRoot);
+            // test_selector upstream renamed the Python CLI flag
+            // --operator-repo-root -> --repo-root (2678142, no legacy alias);
+            // the action input name stays operator-repo-root for caller compat.
+            args.push("--repo-root", params.operatorRepoRoot);
         }
         // Make dist/ importable so `python -m test_selector` finds the package.
         const env = {
@@ -744,7 +747,7 @@ async function run() {
             providedSelectorInputs.push("--skip-imports");
         }
         if (operatorRepoRootRaw) {
-            providedSelectorInputs.push("--operator-repo-root", operatorRepoRootRaw);
+            providedSelectorInputs.push("--repo-root", operatorRepoRootRaw);
         }
         core.endGroup();
         // github-pr and gitcode-pr are mutually exclusive.
