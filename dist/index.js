@@ -554,9 +554,6 @@ async function runPrecisionTest(params) {
         if (params.buildMap) {
             args.push("--build-map");
         }
-        if (params.dedup) {
-            args.push("--dedup");
-        }
         if (params.enableLineMatch) {
             args.push("--enable-line-match");
         }
@@ -653,7 +650,6 @@ async function run() {
         const buildMap = core.getInput("build-map", { required: false }) === "true";
         const minAffectedRaw = core.getInput("min-affected", { required: false });
         const minAffected = parseInt(minAffectedRaw || "1", 10);
-        const dedup = core.getInput("dedup", { required: false }) === "true";
         const enableLineMatchRaw = core.getInput("enable-line-match", { required: false });
         const enableLineMatch = enableLineMatchRaw !== "false";
         const enableFunctionMatchRaw = core.getInput("enable-function-match", { required: false });
@@ -695,7 +691,6 @@ async function run() {
         console.log("  - coverage-dir: (validated)");
         console.log(`  - build-map: ${buildMap}`);
         console.log(`  - min-affected: ${minAffected}`);
-        console.log(`  - dedup: ${dedup}`);
         console.log(`  - enable-line-match: ${enableLineMatch}`);
         console.log(`  - enable-function-match: ${enableFunctionMatch}`);
         console.log(`  - skip-imports: ${skipImports}`);
@@ -741,9 +736,6 @@ async function run() {
         }
         if (minAffectedRaw) {
             providedSelectorInputs.push("--min-affected", minAffectedRaw);
-        }
-        if (dedup) {
-            providedSelectorInputs.push("--dedup");
         }
         if (enableLineMatchRaw) {
             providedSelectorInputs.push(enableLineMatch ? "--enable-line-match" : "--disable-line-match");
@@ -916,7 +908,6 @@ async function run() {
                 coverageDir: mapCoverageDir,
                 buildMap: true,
                 minAffected,
-                dedup,
                 enableLineMatch,
                 enableFunctionMatch,
                 skipImports,
@@ -973,7 +964,6 @@ async function run() {
                 // already exists locally — the Python CLI loads it (no rebuild needed).
                 buildMap,
                 minAffected,
-                dedup,
                 enableLineMatch,
                 enableFunctionMatch,
                 skipImports,

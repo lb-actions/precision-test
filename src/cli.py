@@ -106,12 +106,6 @@ def build_parser(adapter, default_repo: str) -> argparse.ArgumentParser:
         help=f"Minimum affected lines threshold (default: {defaults['min_affected']})",
     )
     parser.add_argument(
-        "--dedup",
-        action="store_true",
-        default=defaults["dedup"],
-        help="Enable deduplication (keep only one test for same covered lines, default off)",
-    )
-    parser.add_argument(
         "--enable-line-match",
         action="store_true",
         default=defaults["enable_line_match"],
@@ -428,7 +422,6 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
                 enable_function_match=args.enable_function_match,
                 enable_file_match=False,  # File-level matching reserved for renamed/deleted files only
                 enable_skip_imports=args.skip_imports,
-                enable_dedup=args.dedup,
                 base_content_getter=base_content_getter,
             )
 
@@ -444,7 +437,6 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
                 enable_function_match=False,  # Disable function match for file-level matching
                 enable_file_match=True,  # Enable file match for renamed/deleted files
                 enable_skip_imports=args.skip_imports,
-                enable_dedup=args.dedup,
             )
             selected.extend(fl_selected)
             expand_reason += fl_expand

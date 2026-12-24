@@ -55,7 +55,6 @@ class TestSelector:
         enable_function_match: bool = True,
         enable_file_match: bool = True,
         enable_skip_imports: bool = False,
-        enable_dedup: bool = False,
         base_content_getter=None,
     ) -> tuple[list[tuple[str, dict[str, set[int]], int]], str]:
         """
@@ -78,7 +77,6 @@ class TestSelector:
             enable_function_match: 是否启用函数级匹配
             enable_file_match: 是否启用文件级匹配
             enable_skip_imports: 是否跳过 import 语句行（仅函数级匹配有效）
-            enable_dedup: 是否启用去重
             base_content_getter: PR base 文件内容回调；提供时以其识别变更函数，避免行号漂移
 
         Returns:
@@ -195,22 +193,6 @@ class TestSelector:
 
             # 按受影响行数排序（多者在前）
             line_results.sort(key=lambda x: x[2], reverse=True)
-
-            # 行级去重：覆盖相同行时仅选择一个测试
-            if line_results and enable_dedup:
-                claimed_lines = set()
-                deduplicated = []
-                for test_case, affected_detail, total_lines in line_results:
-                    # 收集该测试覆盖的所有行
-                    test_lines = set()
-                    for lines in affected_detail.values():
-                        test_lines.update(lines)
-                    # 仅保留有新行的测试
-                    unclaimed = test_lines - claimed_lines
-                    if unclaimed:
-                        deduplicated.append((test_case, affected_detail, len(unclaimed)))
-                        claimed_lines.update(test_lines)
-                line_results = deduplicated
 
         # ----- Stage 2: 函数级匹配（已归类到函数的变更行由此负责） -----
         if changed_functions:

@@ -27,9 +27,6 @@ inputs:
   min-affected:
     description: 'Minimum affected lines threshold (default: 1)'
     required: false
-  dedup:
-    description: 'Enable deduplication (keep only one test for same covered lines)'
-    required: false
   enable-line-match:
     description: 'Enable line-level matching'
     required: false

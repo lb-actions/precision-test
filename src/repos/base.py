@@ -166,5 +166,4 @@ class RepoAdapter(ABC):
             "enable_line_match": True,
             "enable_function_match": True,
             "skip_imports": False,
-            "dedup": False,
         }
