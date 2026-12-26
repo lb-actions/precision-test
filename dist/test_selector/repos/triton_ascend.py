@@ -67,7 +67,44 @@ class TritonAscendAdapter(RepoAdapter):
     # 测试文件检测（PR 内容检测）
     # ------------------------------------------------------------------
     def is_test_file(self, path: str) -> bool:
-        return path.startswith(self.TEST_ROOTS) and fnmatchcase(PurePosixPath(path).name, "test_*.py")
+        """unittest/ 下应纳入 PR 检测的测试文件。
+
+        两类：
+          1. `.mlir` lit 用例（CI 的 `lit` 命令跑 unittest/ 下整棵源码树，
+             含 tla_ut 下那 1 个 .mlir）
+          2. `test_*.py` 标准 pytest 命名（pytest_ut / autotune_ut / reuse_ut /
+             DynamicCVPipeline_ut）
+
+        排除：
+          - `tla_ut/` 下所有 `.py`：tla-tests.yml 已被仓库 admin 手动禁用
+            （state=disabled_manually，2026-11-18 起），CI 不跑这些用例。
+          - conftest.py / blacklist.py：测试基建，不是用例
+          - Inputs/ 下 .py：lit 的辅助脚本，不是 pytest 用例
+        """
+        if not path.startswith(self.TEST_ROOTS):
+            return False
+        name = PurePosixPath(path).name
+        if name.endswith(".mlir"):
+            return True
+        # tla_ut 下 .py 不推荐（tla-tests 已禁用）
+        if "/unittest/tla_ut/" in path:
+            return False
+        if fnmatchcase(name, "test_*.py"):
+            return True
+        return False
+
+    # ------------------------------------------------------------------
+    # C++ 静态映射
+    # ------------------------------------------------------------------
+    #: C++ 静态映射的扫描根（无 C++ 覆盖率数据，靠静态映射推荐用例）
+    CPP_STATIC_ROOT = "third_party/ascend"
+
+    def supports_cpp_static_mapping(self) -> bool:
+        """C++ 改动（.cpp / .h / .td）经静态映射推荐用例。"""
+        return True
+
+    def cpp_static_root(self) -> str:
+        return self.CPP_STATIC_ROOT
 
     # ------------------------------------------------------------------
     # 路径解析

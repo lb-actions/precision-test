@@ -23,6 +23,7 @@ from pathlib import Path
 
 from . import github, gitcode, pr_detector
 from .operators import operator_mapper
+from .operators import triton_ascend_cpp_map
 from .operators import vllm_cpp_operator_map
 from .operators import vllm_operator_map
 from .operators import workflow_mapper
@@ -366,6 +367,33 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
         else:
             print(f"\n=== No changes under {', '.join(triton_roots)}, skipping triton operator mapping ===")
 
+    # ===== Action 1d: C++ 改动 -> 静态精准映射推荐用例 =====
+    #   无 C++ 覆盖率数据，靠静态映射：cpp → Pass/绑定/gtest → 用例。
+    #   只在 diff 含 C/C++ 改动时触发——纯 Python 变更仍走覆盖率精准匹配。
+    cpp_static_selected: list[str] = []
+    if diff_file and adapter.supports_cpp_static_mapping():
+        cpp_changed = triton_ascend_cpp_map.changed_cpp_files(diff_content)
+        if cpp_changed:
+            if not args.repo_root:
+                print("Error: --repo-root is required for C++ static mapping")
+                exit(1)
+            cpp_root = _resolve_abs(BASE_DIR, args.repo_root) / adapter.cpp_static_root()
+            print(f"\n=== Selecting Tests via C++ Static Mapping (root: {adapter.cpp_static_root()}) ===")
+            cpp_result = triton_ascend_cpp_map.select_tests_for_diff(cpp_root, diff_content)
+            for path, cpps in cpp_result["changed_files"].items():
+                print(f"  {path} -> {len(cpps)} cpp")
+            print(
+                f"  changed_files={len(cpp_result['changed_files'])} "
+                f"lit={len(cpp_result['lit'])} pytest={len(cpp_result['pytest'])} "
+                f"gtest={len(cpp_result['gtest'])} unresolved={len(cpp_result['unresolved'])}"
+            )
+            if cpp_result["unresolved"]:
+                print(f"  未推导（无实现 cpp、也无本仓库 cpp 引用）: {', '.join(cpp_result['unresolved'][:5])}")
+            cpp_static_selected = [
+                t for t in cpp_result["selected_tests"] if t not in set(csrc_selected)
+            ]
+            print(f"  -> {len(cpp_static_selected)} tests from C++ static mapping")
+
 
     # ===== Action 2: Detect Python product code changes -> Precision matching =====
     #   按变更目录分流：
@@ -477,6 +505,17 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
                 existing.add(test_name)
                 added += 1
         print(f"\n=== CSRC Operator Mapping Tests Added: {added} ===")
+
+    # Merge C++ static mapping results
+    if cpp_static_selected:
+        existing = {s[0] for s in base_selected}
+        added = 0
+        for test_name in cpp_static_selected:
+            if test_name not in existing:
+                base_selected.append((test_name, {}, 0))
+                existing.add(test_name)
+                added += 1
+        print(f"\n=== C++ Static Mapping Tests Added: {added} ===")
 
     # Merge workflow yml mapping results（PR 改动 tests/ 反查到的引用 yml）
     if workflow_selected:

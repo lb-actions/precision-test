@@ -89,6 +89,22 @@ class RepoAdapter(ABC):
         """triton 算子映射的测试根目录（仅 supports_triton_operator_mapping 时生效）。"""
         return ""
 
+    # ------------------------------------------------------------------
+    # C++ 静态映射（可选能力）
+    # ------------------------------------------------------------------
+    def supports_cpp_static_mapping(self) -> bool:
+        """是否支持 C++ 改动 -> 静态映射 -> 用例推荐。
+
+        默认 False：无 C++ 覆盖率数据时不做静态召回。
+        实现该能力的仓库覆写返回 True，由 cli 调用
+        operators.triton_ascend_cpp_map.select_tests_for_diff。
+        """
+        return False
+
+    def cpp_static_root(self) -> str:
+        """C++ 静态映射的扫描根目录（仓库相对路径，仅 supports_cpp_static_mapping 时生效）。"""
+        return ""
+
     def normalize_recommended_name(self, name: str) -> str:
         """规范化新/删除测试文件加入推荐列表时的条目名（默认原样）。
 

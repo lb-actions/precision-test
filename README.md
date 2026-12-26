@@ -83,8 +83,8 @@ jobs:
 
 | Input | Description | Required | Default |
 |-------|-------------|----------|---------|
-| `repo` | Repository adapter: `vllm_ascend` / `sglang` / `sglang-kernel` / `pytorch` / `msmodeling` / `msmodelslim` / `transformer_engine` / `triton-ascend` | No | `vllm_ascend` |
-| `github-pr` | GitHub PR (vllm_ascend / sglang / sglang-kernel / pytorch / msmodeling / msmodelslim / transformer_engine / triton-ascend), format: `owner/repo#pr_number` or just `pr_number`; pytorch uses upstream `pytorch/pytorch#N` | No | - |
+| `repo` | Repository adapter: `vllm_ascend` / `sglang` / `sglang-kernel` / `pytorch` / `msmodeling` / `msmodelslim` / `transformer_engine` / `verl` / `triton-ascend` | No | `vllm_ascend` |
+| `github-pr` | GitHub PR (vllm_ascend / sglang / sglang-kernel / pytorch / msmodeling / msmodelslim / transformer_engine / verl / triton-ascend), format: `owner/repo#pr_number` or just `pr_number`; pytorch uses upstream `pytorch/pytorch#N` | No | - |
 | `gitcode-pr` | GitCode PR (public fallback module, currently unused by default adapters), format: `owner/repo#pr_number`; mutually exclusive with `github-pr` | No | - |
 | `repo-root` | Repository root of the repo under test, passed to the selector as `--repo-root`. `sglang-kernel`: sgl-kernel-npu checkout (contains `csrc/`, `python/sgl_kernel_npu/`, `tests/python/`) for real-time csrc operator mapping; `verl`: verl checkout — REQUIRED when the PR changes files under `tests/`, `examples/`, or `scripts/` (the run fails otherwise) and it enables the workflow-yml lookup (see note below); `vllm_ascend`: vllm-ascend checkout for csrc + triton operator mapping | No | - |
 | `operator-repo-root` | DEPRECATED legacy alias of `repo-root`; still accepted with a deprecation warning for backward compatibility with existing workflows | No | - |
