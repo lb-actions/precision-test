@@ -72,6 +72,10 @@ outputs:
     description: 'Whether the coverage tar / map upload succeeded (set only when coverage-tar-path is provided)'
   obs-url:
     description: 'Public OBS URL of the uploaded coverage tar (set only when upload succeeded)'
+  uncovered-files:
+    description: 'Comma-separated changed product paths (product-code prefix stripped) that produced no recommendation at all, even after the file-level fallback; a non-empty value means the caller should force a full run for those paths'
+  file-level-fallback-files:
+    description: 'Comma-separated changed product paths that were recommended through the file-level fallback (no line/function-level match, e.g. a change inside a @triton.jit kernel body)'
 
 runs:
   using: 'node20'

@@ -66,6 +66,19 @@ class TestSelector:
         self.adapter = adapter
         #: 公共函数覆盖广度缓存：{（文件, 限定函数名): 覆盖它的用例数}，首次使用时构建
         self._function_breadth: dict[tuple[str, str], int] | None = None
+        #: Per changed product path diagnostics, accumulated over select_tests() calls:
+        #: {normalized_path: {"tests": set(test names), "file_level_fallback": bool}}
+        self.path_diagnostics: dict[str, dict] = {}
+
+    @property
+    def file_level_fallback_paths(self) -> list[str]:
+        """Changed product paths that were recommended via the file-level fallback."""
+        return [p for p, d in self.path_diagnostics.items() if d["file_level_fallback"]]
+
+    @property
+    def uncovered_paths(self) -> list[str]:
+        """Changed product paths with no recommendation at all (after the file-level fallback)."""
+        return [p for p, d in self.path_diagnostics.items() if not d["tests"]]
 
     def _build_function_breadth(self) -> dict[tuple[str, str], int]:
         """统计 Map 中每个 (文件, 限定函数名) 被多少个用例覆盖（带缓存）。"""
@@ -191,6 +204,7 @@ class TestSelector:
         enable_file_match: bool = True,
         enable_skip_imports: bool = False,
         base_content_getter=None,
+        enable_file_fallback: bool = False,
     ) -> tuple[list[tuple[str, dict[str, set[int]], int]], str]:
         """
         基于变更文件选择受影响的测试用例，支持 3 种匹配粒度：
@@ -213,6 +227,8 @@ class TestSelector:
             enable_file_match: 是否启用文件级匹配
             enable_skip_imports: 是否跳过 import 语句行（仅函数级匹配有效）
             base_content_getter: PR base 文件内容回调；提供时以其识别变更函数，避免行号漂移
+            enable_file_fallback: 是否对「行级/函数级均无推荐」的变更路径做文件级兜底
+                （coverage.py 记录不到 @triton.jit kernel 函数体时使用）
 
         Returns:
             (selected_tests, expand_reason)
@@ -387,7 +403,11 @@ class TestSelector:
                     f"  Line match: {len(line_results)} tests, Function match: {len(func_results)} tests, "
                     f"Total: {len(selected)} tests"
                 )
-                return selected, "line+function"
+                expand_reason = "line+function"
+
+        # Tests recommended by line-level / function-level matching (before any
+        # file-level stage), used to attribute recommendations per changed path.
+        precise_names = {test_case for test_case, _, _ in selected}
 
         # ===== Stage 3: 文件级匹配 =====
         if not selected and enable_file_match:
@@ -417,7 +437,99 @@ class TestSelector:
 
             selected.sort(key=lambda x: x[2], reverse=True)
 
+        # ===== Stage 4: per-path tracking + file-level fallback =====
+        # Recommendations are tracked per changed product path: a path whose changed
+        # lines match nothing at line/function level (e.g. a change inside a
+        # @triton.jit kernel body, which coverage.py cannot record) must not be
+        # silently dropped while other paths keep the overall list non-empty.
+        # Such a path is either completed by a file-level fallback or reported as
+        # uncovered through path_diagnostics / uncovered_paths.
+        precise_matches = self._precise_matches_by_path(
+            line_route, changed_functions, enable_line_match
+        )
+        file_level_names = {test_case for test_case, _, _ in selected} - precise_names
+        seen_names = {test_case for test_case, _, _ in selected}
+        fallback_selected: list[tuple[str, dict[str, set[int]], int]] = []
+        for changed_file in normalized_changed:
+            file_matches = self._file_level_matches(changed_file)
+            recommended = set(precise_matches.get(changed_file, set()) & precise_names)
+            if file_level_names:
+                recommended |= {test_case for test_case, _, _ in file_matches} & file_level_names
+            used_fallback = False
+            if not recommended and enable_file_fallback and file_matches:
+                used_fallback = True
+                recommended = {test_case for test_case, _, _ in file_matches}
+                for test_case, covered_lines, total_lines in file_matches:
+                    if test_case not in seen_names:
+                        seen_names.add(test_case)
+                        fallback_selected.append((test_case, {changed_file: covered_lines}, total_lines))
+                print(
+                    f"  [File-level fallback] {changed_file}: no line/function match,"
+                    f" recommending {len(file_matches)} test(s) covering the file"
+                )
+            self._record_path_diagnostics(changed_file, recommended, used_fallback)
+
+        if fallback_selected:
+            fallback_selected.sort(key=lambda x: x[2], reverse=True)
+            selected.extend(fallback_selected)
+
         return selected, expand_reason
+
+    def _precise_matches_by_path(
+        self,
+        line_route: dict[str, set[int]],
+        changed_functions: dict[str, dict[str, set[int]]],
+        enable_line_match: bool,
+    ) -> dict[str, set[str]]:
+        """Map entries matching each changed path at line or function level.
+
+        Mirrors the routing of Stage 1 / Stage 2 so a recommendation can be
+        attributed to the changed path that actually produced it.
+        """
+        matches: dict[str, set[str]] = {}
+        for test_case, data in self.test_case_map.items():
+            covered_files = data["files"]
+            covered_functions = data.get("functions", {})
+            if enable_line_match:
+                for changed_file, route_lines in line_route.items():
+                    if not route_lines:
+                        continue
+                    covered_lines = covered_files.get(changed_file)
+                    if covered_lines and (route_lines & covered_lines):
+                        matches.setdefault(changed_file, set()).add(test_case)
+            for changed_file, func_to_lines in changed_functions.items():
+                known = covered_functions.get(changed_file)
+                if not known:
+                    continue
+                for func_name in func_to_lines:
+                    if func_name in known:
+                        matches.setdefault(changed_file, set()).add(test_case)
+        return matches
+
+    def _file_level_matches(self, changed_file: str) -> list[tuple[str, set[int], int]]:
+        """Every map entry covering changed_file at all (any line or function)."""
+        matches = []
+        for test_case, data in self.test_case_map.items():
+            covered_lines = set(data["files"].get(changed_file) or ())
+            covered_functions = data.get("functions", {}).get(changed_file)
+            if not covered_lines and not covered_functions:
+                continue
+            matches.append((test_case, covered_lines, len(covered_lines)))
+        return matches
+
+    def _record_path_diagnostics(
+        self, path: str, tests: set[str], file_level_fallback: bool
+    ) -> None:
+        """Accumulate the per-path recommendation state across select_tests() calls."""
+        entry = self.path_diagnostics.get(path)
+        if entry is None:
+            self.path_diagnostics[path] = {
+                "tests": set(tests),
+                "file_level_fallback": file_level_fallback,
+            }
+            return
+        entry["tests"] |= tests
+        entry["file_level_fallback"] = entry["file_level_fallback"] or file_level_fallback
 
     def _covered_changed_detail(
         self,

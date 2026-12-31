@@ -18,6 +18,7 @@
 """
 
 import argparse
+import os
 import re
 from pathlib import Path
 
@@ -40,6 +41,19 @@ def _resolve_abs(base: Path, p: str) -> Path:
     """相对路径基于 base 解析，绝对路径保持原样。"""
     path = Path(p)
     return path if path.is_absolute() else base / path
+
+
+def _write_github_output(pairs: dict[str, str]) -> None:
+    """将结果追加写入 GITHUB_OUTPUT（GitHub Actions 步骤输出）；本地运行时静默跳过。"""
+    output_path = os.environ.get("GITHUB_OUTPUT")
+    if not output_path:
+        return
+    with open(output_path, "a", encoding="utf-8") as f:
+        for key, value in pairs.items():
+            if "\n" in value:
+                f.write(f"{key}<<__PRECISION_EOF__\n{value}\n__PRECISION_EOF__\n")
+            else:
+                f.write(f"{key}={value}\n")
 
 
 def _filter_diff_for_paths(diff_content: str, prefixes: tuple[str, ...]) -> str:
@@ -129,6 +143,16 @@ def build_parser(adapter, default_repo: str) -> argparse.ArgumentParser:
     parser.add_argument(
         "--new-tests-output",
         help="Write the new test files extracted from the PR diff to this file (one per line, for the append-table workflow)",
+    )
+    parser.add_argument(
+        "--enable-file-fallback",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in: for a changed file with no line-level / function-level match, recommend "
+            "every test covering that file at all (file-level fallback). Default off, "
+            "which keeps the previous behaviour (such a file is only reported as uncovered)"
+        ),
     )
     parser.add_argument(
         "--repo-root",
@@ -402,6 +426,10 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
     #   一个 PR 可能同时含两类变更，两路都要跑。
     selected: list[tuple[str, dict, int]] = []
     expand_reason = ""
+    #: Changed product paths recommended via the file-level fallback / with no
+    #: recommendation at all (exposed as action outputs, see Output results).
+    file_level_fallback_paths: list[str] = []
+    uncovered_paths: list[str] = []
 
     # ===== Action 2: Detect Python product code changes -> Precision matching =====
     #   按变更目录分流：
@@ -451,6 +479,9 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
                 enable_file_match=False,  # File-level matching reserved for renamed/deleted files only
                 enable_skip_imports=args.skip_imports,
                 base_content_getter=base_content_getter,
+                # Opt-in per-path file-level fallback: a changed file whose body coverage is
+                # not recorded (e.g. a @triton.jit kernel) would otherwise be dropped.
+                enable_file_fallback=args.enable_file_fallback,
             )
 
         # Process renamed/deleted files: file-level matching with the base path
@@ -488,6 +519,18 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
         test_selector.print_selection(
             selected, changed_files_with_lines, min_affected_lines=args.min_affected, expand_reason=expand_reason
         )
+
+        # Per changed product path: report the paths completed by the file-level
+        # fallback and the paths with no recommendation at all, so a mixed PR
+        # (e.g. a Triton kernel plus a Python wrapper) cannot silently under-test.
+        file_level_fallback_paths = test_selector.file_level_fallback_paths
+        uncovered_paths = test_selector.uncovered_paths
+        if file_level_fallback_paths or uncovered_paths:
+            print("\n=== Per-Path Recommendation Coverage ===")
+            for path in file_level_fallback_paths:
+                print(f"  [file-level fallback] {path}: no line/function match, file-level tests recommended")
+            for path in uncovered_paths:
+                print(f"  [uncovered] {path}: no test recommended for this changed path")
     else:
         print("\n=== No product source code changes found ===")
 
@@ -564,6 +607,15 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
         for test_name in test_names:
             f.write(test_name + "\n")
     print(f"\nResults saved to: {output_file}")
+
+    _write_github_output({
+        # Changed product paths (product-code prefix stripped) with no recommendation
+        # at all, even after the file-level fallback: the caller should force a full
+        # run for them. Empty when every changed path produced a recommendation.
+        "uncovered-files": ",".join(uncovered_paths),
+        # Changed product paths recommended through the file-level fallback.
+        "file-level-fallback-files": ",".join(file_level_fallback_paths),
+    })
 
     # Write new test files to a separate file when requested (append-table workflow)
     if args.new_tests_output:

@@ -40,6 +40,11 @@ _PY_OPS_RE = re.compile(r"torch\.ops\.npu\.([A-Za-z0-9_]+)")
 _INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.M)
 _MDEF_RE = re.compile(r'm\.def\(\s*"([A-Za-z0-9_]+)\(')
 
+#: Registration-point files of an operator directory. Some operators split their
+#: registration across several files (e.g. torch_adapter_prepare.cpp /
+#: torch_adapter_runs.cpp), so every torch_adapter*.cpp in the directory counts.
+_ADAPTER_FILE_GLOB = "torch_adapter*.cpp"
+
 
 # ======================================================================
 # 1. csrc 侧解析
@@ -53,6 +58,26 @@ def parse_adapter_ops(adapter_path: Path) -> list[str]:
     seen: dict[str, None] = {}
     for m in _MDEF_RE.finditer(text):
         seen.setdefault(m.group(1))
+    return list(seen)
+
+
+def adapter_files(op_dir: Path) -> list[Path]:
+    """All torch_adapter*.cpp registration files of a directory, in stable name order."""
+    return sorted(
+        (p for p in op_dir.glob(_ADAPTER_FILE_GLOB) if p.is_file()),
+        key=lambda p: p.name,
+    )
+
+
+def parse_dir_adapter_ops(op_dir: Path) -> list[str]:
+    """Merge the m.def("op(...)") names of every torch_adapter*.cpp in a directory.
+
+    Order is stable (file name order, then in-file order) and names are de-duplicated.
+    """
+    seen: dict[str, None] = {}
+    for adapter in adapter_files(op_dir):
+        for op in parse_adapter_ops(adapter):
+            seen.setdefault(op)
     return list(seen)
 
 
@@ -103,6 +128,9 @@ def parse_cmake_registrations(csrc_root: Path) -> dict[str, list[str]]:
     """新 CANN 体系：每个算子目录的 torch_adapter.cpp 即注册点。
 
     扫描含 sgl_register_operator 的 CMakeLists 目录，目录内 torch_adapter.cpp 的 m.def 名即该目录算子集。
+    Every torch_adapter*.cpp in the directory counts as a registration point, so
+    operators that split registration into torch_adapter_prepare.cpp /
+    torch_adapter_runs.cpp are mapped as well.
     """
     dir_ops: dict[str, list[str]] = {}
     for cmk in csrc_root.rglob("CMakeLists.txt"):
@@ -113,11 +141,10 @@ def parse_cmake_registrations(csrc_root: Path) -> dict[str, list[str]]:
         if "sgl_register_operator" not in text:
             continue
         op_dir = cmk.parent
-        adapter = op_dir / "torch_adapter.cpp"
-        if not adapter.exists():
+        if not adapter_files(op_dir):
             continue
         rel_dir = op_dir.relative_to(csrc_root).as_posix()
-        dir_ops[rel_dir] = parse_adapter_ops(adapter)
+        dir_ops[rel_dir] = parse_dir_adapter_ops(op_dir)
     return dir_ops
 
 
@@ -131,9 +158,9 @@ def build_dir_ops(csrc_root: Path) -> dict[str, list[str]]:
     dir_ops["attentions/csrc/plugin"] = list(ATTN_PLUGIN_OPS)
     if (csrc_root / "deepep").is_dir():
         dir_ops["deepep"] = [DEEPEP_OP]
-    dm_adapter = csrc_root / "data_move" / "torch_adapter.cpp"
-    if dm_adapter.exists():
-        dir_ops["data_move"] = parse_adapter_ops(dm_adapter)
+    data_move_dir = csrc_root / "data_move"
+    if adapter_files(data_move_dir):
+        dir_ops["data_move"] = parse_dir_adapter_ops(data_move_dir)
     return dir_ops
 
 
