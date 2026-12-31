@@ -142,7 +142,6 @@ class CodeChangeDetector:
             .py 文件且位于 '{product_code_prefix}' 下，前缀已剥离。
             重命名与删除的文件被排除：它们通过 detect_renames() 在文件级匹配。
         """
-        filter_prefix = self.adapter.product_code_prefix
         renamed_files, deleted_files = self.detect_renames(diff_output)
         renamed_new_paths = set(renamed_files.values())
         deleted_paths = set(deleted_files)
@@ -154,13 +153,14 @@ class CodeChangeDetector:
             # 重命名/删除的文件走文件级匹配，跳过行级解析
             if path in renamed_new_paths or path in deleted_paths:
                 continue
-            # 过滤：仅保留产品代码（排除测试文件等）
-            if not path.startswith(filter_prefix):
+            # 过滤：仅保留产品代码（排除测试文件等），命中任一产品代码前缀即可
+            matched_prefix = self.adapter.match_product_prefix(path)
+            if matched_prefix is None:
                 continue
             if not path.endswith(".py"):
                 continue
-            # 规范化路径：剥离 '{product_code_prefix}' 前缀
-            key = path[len(filter_prefix):]
+            # 规范化路径：剥离命中的产品代码前缀
+            key = path[len(matched_prefix):]
             changed_files[key] = lines
             pairs = pending.get(path) or []
             groups = del_groups.get(path) or []
@@ -184,7 +184,6 @@ class CodeChangeDetector:
             - rename_mapping: {old_path: new_path}
             - deleted_files: [path, ...]（base 路径）
         """
-        prefix = self.adapter.product_code_prefix
         renames = {}
         deleted = []
         current_old_path = None
@@ -205,8 +204,8 @@ class CodeChangeDetector:
                     # 去除 a/ 或 b/ 前缀
                     old_path = current_old_path[2:] if current_old_path.startswith("a/") else current_old_path
                     new_path = current_new_path[2:] if current_new_path.startswith("b/") else current_new_path
-                    # 仅记录产品代码重命名（under prefix）
-                    if old_path.startswith(prefix):
+                    # 仅记录产品代码重命名（命中任一产品代码前缀）
+                    if self.adapter.match_product_prefix(old_path):
                         renames[old_path] = new_path
                     current_old_path = None
                     current_new_path = None
@@ -218,7 +217,7 @@ class CodeChangeDetector:
                 if header_old_path.startswith("a/"):
                     header_old_path = header_old_path[2:]
             elif line.startswith("+++ "):
-                if line[4:].strip() == "/dev/null" and header_old_path and header_old_path.startswith(prefix):
+                if line[4:].strip() == "/dev/null" and header_old_path and self.adapter.match_product_prefix(header_old_path):
                     deleted.append(header_old_path)
                 header_old_path = None
 

@@ -18,6 +18,11 @@ class RepoAdapter(ABC):
     repo_name: str = ""
     #: 产品代码路径前缀（diff / 覆盖率库中的产品代码路径前缀，剥离后得到相对路径）
     product_code_prefix: str = ""
+    #: 额外的产品代码路径前缀（同一包在仓库中存在多种路径形态时使用，如
+    #: sgl-kernel-npu 的 python/sgl_kernel_npu/sgl_kernel_npu/）；长前缀优先匹配
+    extra_product_code_prefixes: tuple[str, ...] = ()
+    #: 推荐结果中需要剔除的测试根目录（如本仓不纳入精准测试范围的模块）
+    exclude_test_roots: tuple[str, ...] = ()
     #: 覆盖率数据目录下的测试用例文件夹命名前缀；None 表示无固定前缀（vllm 用 tests__ 前缀 + cpu-ut）
     test_case_dir_prefix: str | None = None
     #: 覆盖率文件名 glob 模式（测试目录或其 covdata/ 子目录下）。
@@ -60,6 +65,14 @@ class RepoAdapter(ABC):
     # ------------------------------------------------------------------
     # csrc 算子映射（可选能力）
     # ------------------------------------------------------------------
+    def supports_csrc_operator_mapping(self) -> bool:
+        """是否支持 sgl-kernel-npu 风格的 csrc 分散式注册算子映射（operators.operator_mapper）。
+
+        默认 False。实现该能力的仓库由 cli 调用 operators.operator_mapper，
+        覆盖「csrc 变更文件 -> 算子 -> 测试」的静态映射。
+        """
+        return False
+
     def supports_cpp_operator_mapping(self) -> bool:
         """是否支持 csrc -> 算子 -> 测试 的静态映射。
 
@@ -139,19 +152,41 @@ class RepoAdapter(ABC):
     # ------------------------------------------------------------------
     # 路径规范化 / 解析
     # ------------------------------------------------------------------
+    def product_code_prefixes(self) -> tuple[str, ...]:
+        """全部产品代码路径前缀，长前缀优先（避免短前缀先命中导致残留前缀）。"""
+        prefixes = {p for p in (self.product_code_prefix, *self.extra_product_code_prefixes) if p}
+        return tuple(sorted(prefixes, key=len, reverse=True))
+
+    def match_product_prefix(self, path: str) -> str | None:
+        """返回 path 命中的产品代码前缀；未命中任何前缀时返回 None。"""
+        for prefix in self.product_code_prefixes():
+            if path.startswith(prefix):
+                return prefix
+        return None
+
+    def product_code_path(self, rel_path: str) -> str:
+        """规范化相对路径 -> 仓库内产品代码路径（用于向 base 仓库取文件内容）。"""
+        prefixes = self.product_code_prefixes()
+        return f"{prefixes[0]}{rel_path}" if prefixes else rel_path
+
+    def is_excluded_test(self, name: str) -> bool:
+        """推荐条目是否落在排除的测试根目录下。"""
+        return any(name.startswith(root) for root in self.exclude_test_roots)
+
     def strip_product_prefix(self, path: str) -> str:
         """剥离产品代码路径前缀，得到仓库相对路径（无前缀时原样返回）。"""
-        prefix = self.product_code_prefix
-        return path[len(prefix):] if prefix and path.startswith(prefix) else path
+        matched = self.match_product_prefix(path)
+        return path[len(matched):] if matched else path
 
     def normalize_changed_path(self, path: str) -> str:
-        """规范化变更文件路径：优先剥离 PRODUCT_PREFIX，其次剥离 '{repo_name}/' 前缀。
+        """规范化变更文件路径：优先剥离任一产品代码前缀，其次剥离 '{repo_name}/' 前缀。
 
         兼容两种覆盖率库路径风格（sglang: python/sglang/...；vllm: vllm_ascend/...），
         统一到与 test_case_map.json 的 key 一致的相对路径。
         """
-        if self.product_code_prefix and path.startswith(self.product_code_prefix):
-            return path[len(self.product_code_prefix):]
+        matched = self.match_product_prefix(path)
+        if matched:
+            return path[len(matched):]
         prefix = f"{self.repo_name}/"
         if path.startswith(prefix):
             return path[len(prefix):]

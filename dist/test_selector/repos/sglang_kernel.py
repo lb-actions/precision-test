@@ -23,6 +23,11 @@ class SglangKernelAdapter(RepoAdapter):
 
     repo_name = "sgl_kernel_npu"
     product_code_prefix = "sgl_kernel_npu/"
+    #: 本仓 diff 中的真实产品代码路径（长前缀优先匹配，剥离后与 map key 对齐）
+    extra_product_code_prefixes = ("python/sgl_kernel_npu/sgl_kernel_npu/",)
+    #: deepep 不纳入精准测试范围（独立构建，Python 侧通过 deep_ep 包调用）；
+    #: tests/python/sgl_kernel_npu 不在门禁 paths 内，同样剔除
+    exclude_test_roots = ("tests/python/deepep/", "tests/python/sgl_kernel_npu/")
 
     #: 精确匹配路径中独立的 sgl_kernel_npu/ 段（前为路径起点或 /），
     #: 避免含 sgl_kernel_npu 子串的其他路径被误剥
@@ -50,6 +55,13 @@ class SglangKernelAdapter(RepoAdapter):
         """覆盖率库路径含独立的 sgl_kernel_npu/ 段时剥离前缀得到相对路径，否则返回 None。"""
         match = self._PKG_PATH_RE.search(path)
         return match.group(1) if match else None
+
+    # ------------------------------------------------------------------
+    # csrc 算子映射
+    # ------------------------------------------------------------------
+    def supports_csrc_operator_mapping(self) -> bool:
+        """支持 csrc 分散式注册 + include 依赖图的算子映射（operators.operator_mapper）。"""
+        return True
 
     # ------------------------------------------------------------------
     # 测试文件检测（PR 内容检测）

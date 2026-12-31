@@ -234,7 +234,7 @@ class TestSelector:
         if function_match_available:
             for changed_file, changed_lines in normalized_changed.items():
                 if base_content_getter:
-                    base_path = f"{self.adapter.product_code_prefix}{changed_file}"
+                    base_path = self.adapter.product_code_path(changed_file)
                     base_source = base_content_getter(base_path)
                     line_to_function = FunctionParser.get_lines_functions_from_source(
                         base_source, changed_lines, base_path,

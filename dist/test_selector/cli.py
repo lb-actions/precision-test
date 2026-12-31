@@ -18,6 +18,7 @@
 """
 
 import argparse
+import os
 import re
 from pathlib import Path
 
@@ -40,6 +41,19 @@ def _resolve_abs(base: Path, p: str) -> Path:
     """相对路径基于 base 解析，绝对路径保持原样。"""
     path = Path(p)
     return path if path.is_absolute() else base / path
+
+
+def _write_github_output(pairs: dict[str, str]) -> None:
+    """将结果追加写入 GITHUB_OUTPUT（GitHub Actions 步骤输出）；本地运行时静默跳过。"""
+    output_path = os.environ.get("GITHUB_OUTPUT")
+    if not output_path:
+        return
+    with open(output_path, "a", encoding="utf-8") as f:
+        for key, value in pairs.items():
+            if "\n" in value:
+                f.write(f"{key}<<__PRECISION_EOF__\n{value}\n__PRECISION_EOF__\n")
+            else:
+                f.write(f"{key}={value}\n")
 
 
 def _filter_diff_for_paths(diff_content: str, prefixes: tuple[str, ...]) -> str:
@@ -287,6 +301,7 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
     #   vllm-ascend:   vllm_cpp_operator_map（集中式 ops.impl + 文件名约定）
     csrc_selected: list[str] = []
     csrc_files: list[str] = []
+    infra_files: list[str] = []
     if diff_file:
         # a/ 与 b/ 都扫：被删除的文件只在 --- a/ 侧出现
         csrc_files = sorted({
@@ -294,7 +309,7 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
             for path in re.findall(r"(?:^|\s)(?:a|b)/(csrc/[^\s]+)", diff_content, flags=re.M)
             if not path.lower().endswith(".md")
         })
-    if csrc_files and adapter.repo_name == "sgl_kernel_npu":
+    if csrc_files and adapter.supports_csrc_operator_mapping():
         if not args.repo_root:
             print("Error: --repo-root is required for real-time csrc operator mapping")
             exit(1)
@@ -302,12 +317,17 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
         print(f"\n=== Building Real-Time CSRC Operator Mapping ({len(csrc_files)} changed files) ===")
         op_map = operator_mapper.build_operator_map(repo_root)
         selection = operator_mapper.select_tests_for_files(op_map, csrc_files)
+        files_table = op_map.get("files", {})
         for f, tests in selection.items():
             if tests:
                 print(f"  {f}: {len(tests)} tests")
                 csrc_selected.extend(tests)
             else:
-                print(f"  {f}: (INFRA, no tests)")
+                # 区分两类"无测试"：未命中任何算子（unmapped）与命中算子但无用例（no-tests）
+                entry = files_table.get(f) or {}
+                reason = "no-tests" if entry.get("ops") else "unmapped"
+                print(f"  {f}: (INFRA:{reason}, no tests)")
+                infra_files.append(f"{f}:{reason}")
         csrc_selected = sorted(set(csrc_selected))
         print(f"  -> {len(csrc_selected)} tests from csrc operator mapping")
     elif csrc_files and adapter.supports_cpp_operator_mapping():
@@ -551,7 +571,13 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
         ]
 
     # ===== Output results =====
-    test_names = [s[0] for s in base_selected]
+    # 剔除不在精准测试范围内的测试根目录（如 deepep）
+    excluded = sorted({s[0] for s in base_selected if adapter.is_excluded_test(s[0])})
+    if excluded:
+        print(f"\n=== Excluded Tests (out of scope): {len(excluded)} ===")
+        for name in excluded:
+            print(f"  {name}")
+    test_names = [s[0] for s in base_selected if not adapter.is_excluded_test(s[0])]
     if test_names:
         print(f"\n=== Recommended Test Cases ({len(test_names)} tests) ===")
         print(test_names)
@@ -564,6 +590,15 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
         for test_name in test_names:
             f.write(test_name + "\n")
     print(f"\nResults saved to: {output_file}")
+
+    # 显式暴露"必须回退全量"的信号：csrc 未命中算子 / 命中但无用例 / 推荐为空
+    full_run_required = bool(infra_files) or not test_names
+    _write_github_output({
+        "test-list-file": str(output_file),
+        "test-count": str(len(test_names)),
+        "full-run-required": "true" if full_run_required else "false",
+        "infra-files": ",".join(infra_files),
+    })
 
     # Write new test files to a separate file when requested (append-table workflow)
     if args.new_tests_output:

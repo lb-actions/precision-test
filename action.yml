@@ -72,6 +72,14 @@ outputs:
     description: 'Whether the coverage tar / map upload succeeded (set only when coverage-tar-path is provided)'
   obs-url:
     description: 'Public OBS URL of the uploaded coverage tar (set only when upload succeeded)'
+  test-list-file:
+    description: 'Path to the recommended test list file (one test path per line)'
+  test-count:
+    description: 'Number of recommended tests'
+  full-run-required:
+    description: 'true when the caller must fall back to a full run (csrc INFRA changes or empty recommendation)'
+  infra-files:
+    description: 'Comma-separated csrc files that yielded no tests, each suffixed with :unmapped or :no-tests'
 
 runs:
   using: 'node20'
